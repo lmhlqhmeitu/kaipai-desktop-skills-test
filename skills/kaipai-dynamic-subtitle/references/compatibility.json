@@ -1,0 +1,25 @@
+{
+  "skill_version": "0.3.4",
+  "client_kind": "kaipai-desktop-native",
+  "minimum_client_version": "1.1.80",
+  "schema_version": 1,
+  "input_schema_version": 1,
+  "commands": {
+    "capabilities": "read_only",
+    "one_click_pack": "generate_new",
+    "export": "read_only",
+    "subtitle list": "read_only",
+    "subtitle apply": "mutate_in_place",
+    "diagnose": "read_only",
+    "skills status": "read_only",
+    "skills repair": "read_only",
+    "skills enable": "read_only",
+    "skills disable": "read_only"
+  },
+  "required_security": [
+    "native_publisher_verification",
+    "compiled_skill_manifest",
+    "automatic_skill_recovery",
+    "desktop_export_billing"
+  ]
+}

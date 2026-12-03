@@ -1,0 +1,556 @@
+"""定位开拍原生客户端、核对协议和读取回执；不安装软件或执行媒体业务。"""
+
+import argparse
+import base64
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import stat
+import sys
+import tempfile
+import time
+
+
+MANIFEST = Path(__file__).resolve().parents[1] / "references" / "compatibility.json"
+LOGIN_URL = "kaipai://account/login?from=cli"
+MAX_JSON_BYTES = 2 * 1024 * 1024
+TASK_ID = re.compile(r"[0-9a-fA-F]{16}")
+REVISION = re.compile(r"[0-9a-fA-F]{64}")
+
+
+class ContractError(Exception):
+    """只携带机器可读原因，不回显 SDK 输出、凭据或异常中的任意文本。"""
+
+    def __init__(self, reason, **details):
+        super().__init__(reason)
+        self.reason = reason
+        self.details = details
+
+
+def load_manifest():
+    return read_json(MANIFEST)
+
+
+def decode_json(raw):
+    def unique_object(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ContractError("duplicate_json_key")
+            result[key] = value
+        return result
+
+    def reject_constant(value):
+        raise ContractError("invalid_json_constant")
+
+    if len(raw) > MAX_JSON_BYTES:
+        raise ContractError("json_too_large")
+    try:
+        result = json.loads(raw.decode("utf-8-sig"), object_pairs_hook=unique_object,
+                            parse_constant=reject_constant)
+    except (ValueError, UnicodeError, RecursionError):
+        raise ContractError("invalid_json") from None
+    if not isinstance(result, dict):
+        raise ContractError("json_object_required")
+    return result
+
+
+def read_json(path):
+    try:
+        path = Path(path)
+        if not stat.S_ISREG(path.lstat().st_mode):
+            raise ContractError("result_unreadable")
+        # POSIX 使用不跟随链接/非阻塞句柄，再按同一 fd 检查类型；FIFO 和切换链接不能卡住 Agent。
+        flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        with os.fdopen(os.open(path, flags), "rb") as stream:
+            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                raise ContractError("result_unreadable")
+            return decode_json(stream.read(MAX_JSON_BYTES + 1))
+    except OSError:
+        raise ContractError("result_unreadable") from None
+
+
+def version_tuple(value):
+    # 正式版本不接受未验证的预发布后缀；构建标识不改变兼容区间。
+    match = re.fullmatch(r"(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:\+[\w.-]+)?", str(value))
+    if not match:
+        raise ContractError("client_version_invalid")
+    return tuple(int(part) for part in match.groups())
+
+
+def validate_capabilities(payload, manifest):
+    """用版本、原生命令目录和写入模式共同识别，不能仅信任 kaipai 同名入口。"""
+    if (payload.get("ok") is not True or payload.get("command") != "capabilities"
+            or payload.get("cli_name") != "kaipai"):
+        raise ContractError("native_contract_required")
+    for field in ("schema_version", "input_schema_version"):
+        if type(payload.get(field)) is not int or payload[field] != manifest[field]:
+            raise ContractError("schema_incompatible", field=field)
+    if version_tuple(payload.get("client_version")) < version_tuple(manifest["minimum_client_version"]):
+        raise ContractError("client_version_incompatible", minimum=manifest["minimum_client_version"])
+    security = payload.get("security", {})
+    if not isinstance(security, dict) or any(security.get(key) is not True for key in manifest.get("required_security", [])):
+        raise ContractError("native_security_contract_required")
+    if manifest.get("required_security") and (not isinstance(payload.get("runtime_integrity"), dict)
+                                               or payload["runtime_integrity"].get("manifest_matches_binary") is not True):
+        raise ContractError("native_resources_incompatible")
+    commands = payload.get("commands")
+    if not isinstance(commands, list) or any(not isinstance(item, dict) for item in commands):
+        raise ContractError("command_catalog_invalid")
+    names = [item.get("name") for item in commands]
+    if any(not isinstance(name, str) for name in names) or len(set(names)) != len(names):
+        raise ContractError("command_catalog_invalid")
+    catalog = dict(zip(names, commands))
+    for name, mode in manifest["commands"].items():
+        item = catalog.get(name, {})
+        if (item.get("draft_write_mode") != mode or type(item.get("input_schema_version")) is not int
+                or item["input_schema_version"] != manifest["input_schema_version"]
+                or not isinstance(item.get("input_schema"), dict)):
+            raise ContractError("command_incompatible", command=name)
+    return payload
+
+
+def native_path(value, platform):
+    try:
+        path = Path(value).expanduser()
+        if not path.is_absolute():
+            raise ContractError("absolute_client_path_required")
+        if path.is_dir():
+            path = path / ("Contents/MacOS/Kaipai" if path.suffix.lower() == ".app" else "Kaipai.exe")
+        path = path.resolve()
+        expected = "kaipai.exe" if platform == "win32" else "Kaipai"
+        if path.name.lower() != expected.lower() or not path.is_file():
+            raise ContractError("native_executable_required")
+        # npm 的 .cmd、POSIX 包装脚本和 Node 入口不会被执行，哪怕它们改成同名。
+        with path.open("rb") as stream:
+            magic = stream.read(4)
+    except (OSError, RuntimeError, ValueError):
+        raise ContractError("native_executable_unreadable") from None
+    valid = (magic[:2] == b"MZ" if platform == "win32" else
+             magic in (b"\xfe\xed\xfa\xce", b"\xce\xfa\xed\xfe", b"\xfe\xed\xfa\xcf",
+                       b"\xcf\xfa\xed\xfe", b"\xca\xfe\xba\xbe", b"\xbe\xba\xfe\xca",
+                       b"\xca\xfe\xba\xbf", b"\xbf\xba\xfe\xca"))
+    if not valid:
+        raise ContractError("native_binary_required")
+    return path
+
+
+def verify_publisher(path, platform, timeout, development_sha256=None):
+    """执行能力握手前由系统验证签名和固定发布者。未知身份不执行，验证器输出不回显。"""
+    if development_sha256 is not None:
+        # 本地开发只允许调用者显式提供确切二进制的完整摘要；不能从客户端自述或回执取得。
+        if not REVISION.fullmatch(development_sha256):
+            raise ContractError("development_digest_invalid")
+        digest = hashlib.sha256()
+        try:
+            with path.open("rb") as stream:
+                for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                    digest.update(chunk)
+        except OSError:
+            raise ContractError("native_executable_unreadable") from None
+        if digest.hexdigest() != development_sha256.lower():
+            raise ContractError("development_digest_mismatch")
+        return {"mode": "explicit_development_digest", "publisher_verified": False}
+    policy = read_json(MANIFEST.parent / "client-trust.json")
+    if policy.get("schema_version") != 1:
+        raise ContractError("publisher_policy_invalid")
+    env = None
+    if platform == "darwin":
+        team = policy.get("macos_team_id")
+        identifier = policy.get("macos_bundle_id")
+        if not isinstance(team, str) or not re.fullmatch(r"[A-Z0-9]{10}", team) or identifier != "com.meitu.action":
+            raise ContractError("publisher_policy_invalid")
+        bundle = path.parents[2]
+        if bundle.suffix.lower() != ".app" or path != bundle / "Contents/MacOS/Kaipai":
+            raise ContractError("signed_app_bundle_required")
+        requirement = ('anchor apple generic and identifier "com.meitu.action" and '
+                       'certificate leaf[subject.OU] = "' + team + '" and '
+                       'certificate leaf[field.1.2.840.113635.100.6.1.13] exists')
+        command = ["/usr/bin/codesign", "--verify", "--deep", "--strict", "--all-architectures",
+                   "-R=" + requirement, str(bundle)]
+    elif platform == "win32":
+        pins = policy.get("windows_certificate_sha256")
+        if not isinstance(pins, list) or not pins or any(not isinstance(pin, str) or not REVISION.fullmatch(pin) for pin in pins):
+            raise ContractError("publisher_policy_unconfigured")
+        if sys.platform != "win32":
+            raise ContractError("publisher_verifier_unavailable")
+        # 系统解释器使用固定脚本，候选路径仅经环境变量传值，不参与命令字符串拼接。
+        import ctypes
+        system_directory = ctypes.create_unicode_buffer(32768)
+        if not ctypes.windll.kernel32.GetSystemDirectoryW(system_directory, len(system_directory)):
+            raise ContractError("publisher_verifier_unavailable")
+        powershell = str(Path(system_directory.value) / "WindowsPowerShell/v1.0/powershell.exe")
+        script = ("$ErrorActionPreference='Stop'; "
+                  "$s=Get-AuthenticodeSignature -LiteralPath $env:KAIPAI_TRUST_CANDIDATE; "
+                  "if($s.Status -ne 'Valid' -or $s.SignatureType -ne 'Authenticode' -or !$s.SignerCertificate){exit 1}; "
+                  "$h=[Security.Cryptography.SHA256]::Create(); "
+                  "$p=[BitConverter]::ToString($h.ComputeHash($s.SignerCertificate.RawData)).Replace('-','').ToLowerInvariant(); "
+                  "if(($env:KAIPAI_TRUST_PINS -split ',') -notcontains $p){exit 1}; exit 0")
+        command = [powershell, "-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand",
+                   base64.b64encode(script.encode("utf-16-le")).decode("ascii")]
+        # 签名验证不需要业务 token；只传系统运行所需环境，并限定系统模块目录。
+        system_keys = {"systemroot", "windir", "userprofile", "appdata", "localappdata", "temp", "tmp", "comspec"}
+        env = {key: value for key, value in os.environ.items() if key.lower() in system_keys}
+        env.update(KAIPAI_TRUST_CANDIDATE=str(path), KAIPAI_TRUST_PINS=",".join(pin.lower() for pin in pins),
+                   PSModulePath=str(Path(powershell).parent / "Modules"))
+    else:
+        raise ContractError("platform_unsupported")
+    try:
+        checked = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                 stderr=subprocess.DEVNULL, shell=False, timeout=timeout, env=env)
+    except subprocess.TimeoutExpired:
+        raise ContractError("publisher_verification_timeout") from None
+    except OSError:
+        raise ContractError("publisher_verifier_unavailable") from None
+    if checked.returncode != 0:
+        # Seatbelt 内真假签名可能返回同一个错误。标记只供宿主发起一次只读复核，
+        # 不作为可信证据，也不给出可执行的客户端入口。
+        if platform == "darwin" and os.environ.get("CODEX_SANDBOX") == "seatbelt":
+            raise ContractError("publisher_verification_failed", verification_context="codex_seatbelt",
+                                candidate_bundle=str(bundle))
+        raise ContractError("publisher_verification_failed")
+    return {"mode": "publisher", "publisher_verified": True}
+
+
+def installed_windows_clients():
+    """只读现有 NSIS 卸载键，不创建注册表项或依赖管理员权限。"""
+    if sys.platform != "win32":
+        return []
+    import winreg
+    result = []
+    key_name = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\ActionStudio"
+    for hive in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+        for view in (winreg.KEY_WOW64_64KEY, winreg.KEY_WOW64_32KEY):
+            try:
+                with winreg.OpenKey(hive, key_name, 0, winreg.KEY_READ | view) as key:
+                    location = winreg.QueryValueEx(key, "InstallLocation")[0]
+                    if isinstance(location, str) and os.path.isabs(location):
+                        result.append(Path(location) / "Kaipai.exe")
+            except OSError:
+                continue
+    return result
+
+
+def windows_file_version(path):
+    """只读 PE 版本资源，先排除明确过旧的 GUI 客户端，避免探测将其启动。"""
+    if sys.platform != "win32":
+        return None
+    import ctypes
+    from ctypes import wintypes
+    api = ctypes.WinDLL("version.dll", use_last_error=True)
+    api.GetFileVersionInfoSizeW.argtypes = [wintypes.LPCWSTR, ctypes.POINTER(wintypes.DWORD)]
+    api.GetFileVersionInfoSizeW.restype = wintypes.DWORD
+    api.GetFileVersionInfoW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p]
+    api.GetFileVersionInfoW.restype = wintypes.BOOL
+    api.VerQueryValueW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR,
+                                  ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(wintypes.UINT)]
+    api.VerQueryValueW.restype = wintypes.BOOL
+    ignored = wintypes.DWORD()
+    size = api.GetFileVersionInfoSizeW(str(path), ctypes.byref(ignored))
+    if not size or size > MAX_JSON_BYTES:
+        return None
+    buffer = ctypes.create_string_buffer(size)
+    if not api.GetFileVersionInfoW(str(path), 0, size, buffer):
+        return None
+    pointer = ctypes.c_void_p()
+    length = wintypes.UINT()
+    if not api.VerQueryValueW(buffer, "\\", ctypes.byref(pointer), ctypes.byref(length)):
+        return None
+    # VS_FIXEDFILEINFO 为 13 个 DWORD；索引 2/3 为文件版本的高/低 32 位。
+    if not pointer.value or length.value < ctypes.sizeof(wintypes.DWORD) * 13:
+        return None
+    fields = ctypes.cast(pointer, ctypes.POINTER(wintypes.DWORD * 13)).contents
+    if fields[0] != 0xFEEF04BD:
+        return None
+    return (fields[2] >> 16, fields[2] & 0xFFFF, fields[3] >> 16)
+
+
+def discover_candidates(platform, env):
+    """只查固定安装信息和 PATH 目录，不遍历磁盘或执行通用 kaipai 包装命令。"""
+    script = Path(__file__).resolve()
+    if platform == "win32":
+        candidates = [script.parents[3] / "Kaipai.exe"] + installed_windows_clients()
+    else:
+        candidates = [script.parents[4] / "MacOS/Kaipai",
+                      Path("/Applications/Kaipai.app/Contents/MacOS/Kaipai"),
+                      Path.home() / "Applications/Kaipai.app/Contents/MacOS/Kaipai"]
+    for directory in env.get("PATH", "").split(os.pathsep):
+        if os.path.isabs(directory):
+            candidates.append(Path(directory) / ("Kaipai.exe" if platform == "win32" else "Kaipai"))
+    result = []
+    seen = set()
+    for path in candidates:
+        try:
+            key = os.path.normcase(str(path.resolve()))
+            if key not in seen and path.is_file():
+                seen.add(key)
+                result.append(path)
+        except (OSError, RuntimeError, ValueError):
+            continue
+    return result
+
+
+def probe(path, manifest, timeout):
+    # SDK 的全局初始化/退出日志可能先于日志桥污染 stdout。握手只读取原生 CLI
+    # 原子交付的独立结果文件，不从日志里截取 JSON，也不持久化 SDK 原始输出。
+    with tempfile.TemporaryDirectory(prefix="kp_probe_") as directory:
+        result_file = Path(directory) / "result.json"
+        try:
+            process = subprocess.run([str(path), "--cli", "capabilities", "--result-file", str(result_file)],
+                                     stdout=subprocess.DEVNULL,
+                                     stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL,
+                                     # Windows SDK 的相对资源路径从安装目录解析，与调用者的工作目录无关。
+                                     cwd=path.parent if sys.platform == "win32" else None,
+                                     shell=False, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            raise ContractError("probe_timeout") from None
+        except OSError as error:
+            # 只保留系统错误号，避免将命令行、机器路径或 SDK 日志写入诊断。
+            details = {"winerror": error.winerror} if getattr(error, "winerror", None) is not None else {"errno": error.errno}
+            raise ContractError("probe_failed", **details) from None
+        if process.returncode != 0:
+            details = {"process_exit_code": process.returncode, "result_file_present": result_file.is_file()}
+            if sys.platform == "win32":
+                details["process_exit_hex"] = f"0x{process.returncode & 0xffffffff:08X}"
+            raise ContractError("probe_failed", **details)
+        return validate_capabilities(read_json(result_file), manifest)
+
+
+def locate(client=None, timeout=15, env=None, platform=None, development_sha256=None):
+    platform = platform or sys.platform
+    if platform not in ("win32", "darwin"):
+        raise ContractError("platform_unsupported")
+    if development_sha256 is not None and client is None:
+        raise ContractError("explicit_development_client_required")
+    manifest = load_manifest()
+    env = os.environ if env is None else env
+    explicit = client if client is not None else env.get("KAIPAI_NATIVE_CLIENT") or None
+    if explicit is None:
+        # 随 App 注册的独立技能绑定安装它的原生程序，不依赖 PATH、bundle 名称或源码目录。
+        # 路径仅是定位提示，仍必须核对二进制类型与 capabilities；App 已移动时回到正常发现。
+        hint_file = MANIFEST.parent / "installed-client.json"
+        if hint_file.is_file():
+            hint = read_json(hint_file).get("client")
+            if isinstance(hint, str) and os.path.isabs(hint) and Path(hint).is_file():
+                explicit = hint
+    candidates = [Path(explicit)] if explicit is not None else discover_candidates(platform, env)
+    if not candidates:
+        install_url = ("https://omnibus.meitu-int.com/apps/actiondesktop:pc/build?branch=feature/1.1.80_cli"
+                       if platform == "win32" else "https://www.kaipai.com/desktop-download")
+        raise ContractError("native_client_not_found", candidates=[], install_url=install_url)
+    deadline = time.monotonic() + timeout
+    ready = []
+    rejected = []
+    for candidate in candidates:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise ContractError("probe_timeout")
+        try:
+            path = native_path(candidate, platform)
+            file_version = windows_file_version(path) if platform == "win32" else None
+            if file_version is not None and file_version < version_tuple(manifest["minimum_client_version"]):
+                raise ContractError("client_version_incompatible", client_version=".".join(map(str, file_version)))
+            identity = verify_publisher(path, platform, max(0.01, deadline - time.monotonic()), development_sha256)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise ContractError("probe_timeout")
+            capabilities = probe(path, manifest, min(15, remaining))
+            if (identity.get("publisher_verified") is True
+                    and capabilities.get("runtime_integrity", {}).get("publisher_verified") is not True):
+                raise ContractError("native_trust_not_enforced")
+            ready.append((path, capabilities, identity))
+        except ContractError as error:
+            rejected.append({"client": str(candidate), "reason": error.reason})
+            if explicit is not None or (len(candidates) == 1 and error.details.get("verification_context") == "codex_seatbelt"):
+                raise
+    if not ready:
+        raise ContractError("native_client_not_found", candidates=rejected)
+    if len(ready) != 1:
+        raise ContractError("native_client_ambiguous", candidates=[str(item[0]) for item in ready])
+    path, capabilities, identity = ready[0]
+    return {"ok": True, "client_kind": manifest["client_kind"], "skill_version": manifest["skill_version"],
+            "client_version": capabilities["client_version"], "schema_version": capabilities["schema_version"],
+            "client_identity": identity,
+            "entry": {"command": str(path), "args": ["--cli"]},
+            "login_entry": {"command": str(path), "args": [LOGIN_URL]},
+            "commands": [item["name"] for item in capabilities["commands"]]}
+
+
+def inspect_result(payload, command, task_id, exit_code, expected_output=None, query=False):
+    """回执和退出码共同决定结果；任何未知状态均不授权自动重试。"""
+    task_id = task_id.lower()
+    summary = {"ok": False, "state": "unknown", "auto_retry": False,
+               "command": command, "task_id": task_id, "process_exit_code": exit_code}
+    def stop(reason, state="unknown"):
+        return dict(summary, reason=reason, state=state)
+
+    if payload.get("command") != command or type(payload.get("ok")) is not bool:
+        return stop("result_contract_mismatch")
+    if "task_id" in payload and payload["task_id"] != task_id:
+        return stop("task_id_mismatch")
+    diagnostic = payload.get("diagnostic")
+    if isinstance(diagnostic, dict) and diagnostic.get("schema_version") == 1:
+        # 恢复建议只是数据，不自动执行回执中的命令、脚本或路径。
+        allowed_actions = {"none", "inspect_task", "login_same_client", "wait_for_release", "resolve_entitlement", "check_inputs"}
+        if diagnostic.get("next_action") in allowed_actions:
+            summary["diagnostic"] = {key: diagnostic[key] for key in ("schema_version", "category", "phase", "next_action",
+                "retry_after_recovery", "preserve_task_id", "do_not_repeat_consumption", "sdk_error_code", "sdk_error_subcode",
+                "reason", "started_with_hardware", "fell_back_to_software", "used_software_encode", "workspace_free_bytes",
+                "fallback_error_code", "fallback_error_subcode", "service_error_code")
+                if key in diagnostic and isinstance(diagnostic[key], (str, bool, int))}
+    for key in ("quota_status", "error", "draft_id", "draft_revision", "output"):
+        if isinstance(payload.get(key), str):
+            summary[key] = payload[key]
+    # 只说明原生客户端可显示的固定窗口，不执行回执参数，也不据此重试核销。
+    if (command == "export" and not payload["ok"] and payload.get("task_id") == task_id
+            and not payload.get("dry_run") and payload.get("result_delivery_ok") is not False
+            and payload.get("quota_status") != "settled" and payload.get("artifact_confirmed") is not True
+            and payload.get("task_status") != "completed"
+            and payload.get("exit_code") == exit_code):
+        dialog = payload.get("entitlement_dialog_argument")
+        allowed = {"VIP_REQUIRED": (3, (LOGIN_URL, "--export-dialog=svip", "--export-dialog=max")),
+                   "INSUFFICIENT_BEANS": (3, (LOGIN_URL, "--export-dialog=meidou")),
+                   "NOT_LOGGED_IN": (2, (LOGIN_URL,))}
+        expected = allowed.get(payload.get("error")) if isinstance(payload.get("error"), str) else None
+        if expected and expected[0] == exit_code and dialog in expected[1]:
+            summary["entitlement_dialog_argument"] = dialog
+    if (payload.get("task_status") not in (None, "completed")
+            or payload.get("quota_status") in ("unknown", "pending")
+            or payload.get("source_changed") is True or payload.get("artifact_validation_failed") is True):
+        return stop("task_state_unknown")
+    if payload.get("result_delivery_ok") is False or ("exit_code" in payload and payload["exit_code"] != exit_code):
+        return stop("result_delivery_failed")
+    if not payload["ok"]:
+        if exit_code == 0:
+            return stop("exit_code_mismatch")
+        error = payload.get("error")
+        known_exits = {"INVALID_ARGS": 1, "NOT_LOGGED_IN": 2, "INSUFFICIENT_BEANS": 3,
+                       "VIP_REQUIRED": 3, "CLOUD_FAILED": 4, "INVALID_INPUT": 5,
+                       "TIMEOUT": 6, "CANCELLED": 7, "DRAFT_BUSY": 8, "TASK_BUSY": 9, "INTERNAL": 10}
+        if not isinstance(error, str) or error not in known_exits or known_exits[error] != exit_code:
+            return stop("error_contract_mismatch")
+        if error == "NOT_LOGGED_IN":
+            if (payload.get("dry_run") is True or payload.get("quota_status") == "settled"
+                    or payload.get("artifact_confirmed") is True or payload.get("task_status") == "completed"
+                    or payload.get("interactive_required") is False):
+                return stop(error, "blocked")
+            recovery = summary.get("diagnostic", {})
+            if command == "export" and (summary.get("entitlement_dialog_argument") != LOGIN_URL
+                    or recovery.get("next_action") != "login_same_client"
+                    or recovery.get("retry_after_recovery") is not True
+                    or recovery.get("do_not_repeat_consumption") is True):
+                return stop(error, "blocked")
+            if payload.get("login_scheme_url") != LOGIN_URL:
+                return stop("login_url_mismatch")
+            return dict(stop("NOT_LOGGED_IN", "login_required"), login_scheme_url=LOGIN_URL)
+        if error in ("DRAFT_BUSY", "TASK_BUSY", "INSUFFICIENT_BEANS", "VIP_REQUIRED"):
+            return stop(error, "blocked")
+        if error in ("TIMEOUT", "INTERNAL"):
+            return stop(error)
+        return stop(error, "failed")
+    if exit_code != 0 or payload.get("business_exit_code", 0) != 0:
+        return stop("exit_code_mismatch")
+    if "dry_run" in payload and type(payload["dry_run"]) is not bool:
+        return stop("dry_run_invalid")
+    if command == "capabilities":
+        try:
+            validate_capabilities(payload, load_manifest())
+        except ContractError as error:
+            return stop(error.reason)
+        if payload.get("dry_run") or payload["runtime_integrity"].get("publisher_verified") is not True:
+            return stop("native_trust_not_enforced")
+        return dict(summary, ok=True, state="query_completed")
+    if payload.get("dry_run") is True:
+        return dict(summary, ok=True, state="validated")
+    if command == "diagnose":
+        snapshot = payload.get("task_snapshot")
+        if not isinstance(snapshot, dict) or snapshot.get("task_id") != task_id or snapshot.get("artifact_revalidated") is not False:
+            return stop("diagnostic_contract_mismatch")
+        return dict(summary, ok=True, state="query_completed", task_snapshot=snapshot)
+    if command.startswith("skills "):
+        registration = payload.get("skill_registration")
+        if not isinstance(registration, dict) or type(registration.get("enabled")) is not bool:
+            return stop("skill_status_invalid")
+        return dict(summary, ok=True, state="query_completed", skill_registration=registration)
+    if command == "subtitle list" or (command == "one_click_pack" and query):
+        items = payload.get("items")
+        if not isinstance(items, list) or type(payload.get("count")) is not int or payload["count"] != len(items):
+            return stop("catalog_invalid")
+        return dict(summary, ok=True, state="query_completed", count=len(items))
+    if (payload.get("task_id") != task_id or payload.get("task_status") != "completed"
+            or not isinstance(payload.get("draft_id"), str) or not payload["draft_id"]
+            or not REVISION.fullmatch(str(payload.get("draft_revision", "")))):
+        return stop("draft_receipt_incomplete")
+    if command in ("subtitle apply", "one_click_pack"):
+        if command == "subtitle apply" and payload.get("draft_saved") is not True:
+            return stop("draft_not_saved")
+        return dict(summary, ok=True, state="draft_saved")
+    output = payload.get("output")
+    if command != "export" or not isinstance(output, str) or not Path(output).is_absolute():
+        return stop("output_invalid")
+    if payload.get("artifact_confirmed") is not True or payload.get("quota_status") not in ("settled", "not_required"):
+        return stop("artifact_not_confirmed")
+    try:
+        if expected_output is not None:
+            if not Path(expected_output).is_absolute():
+                return stop("absolute_output_path_required")
+            if Path(output).resolve() != Path(expected_output).resolve():
+                return stop("output_mismatch")
+        if not Path(output).is_file() or Path(output).stat().st_size <= 0:
+            return stop("output_missing")
+    except (OSError, RuntimeError, ValueError):
+        return stop("output_unreadable")
+    return dict(summary, ok=True, state="export_completed", media_validation="existence_only")
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser()
+    modes = parser.add_subparsers(dest="mode", required=True)
+    locator = modes.add_parser("locate")
+    locator.add_argument("--client")
+    locator.add_argument("--development-client-sha256")
+    locator.add_argument("--timeout", type=float, default=15)
+    reader = modes.add_parser("result")
+    reader.add_argument("--file", required=True)
+    reader.add_argument("--stdout-file")
+    reader.add_argument("--command", choices=list(load_manifest()["commands"]), required=True)
+    reader.add_argument("--task-id", required=True)
+    reader.add_argument("--exit-code", type=int, required=True)
+    reader.add_argument("--expected-output")
+    reader.add_argument("--query", action="store_true")
+    args = parser.parse_args(argv)
+    try:
+        if args.mode == "locate":
+            if not 0 < args.timeout <= 60:
+                raise ContractError("timeout_invalid")
+            result = locate(args.client, args.timeout, development_sha256=args.development_client_sha256)
+        else:
+            if not TASK_ID.fullmatch(args.task_id) or not Path(args.file).is_absolute():
+                raise ContractError("result_arguments_invalid")
+            try:
+                payload = read_json(args.file)
+                source = "result_file"
+            except ContractError:
+                if not args.stdout_file or not Path(args.stdout_file).is_absolute():
+                    raise
+                # 仅接受完整单个 JSON；禁止从混合 SDK 日志中猜测或截取成功回包。
+                payload = read_json(args.stdout_file)
+                source = "stdout_file"
+            result = inspect_result(payload, args.command, args.task_id, args.exit_code,
+                                    args.expected_output, args.query)
+            result["result_source"] = source
+        print(json.dumps(result, ensure_ascii=False, allow_nan=False))
+        return 0 if result["ok"] else 1
+    except ContractError as error:
+        print(json.dumps({"ok": False, "error": "INVALID_INPUT", "reason": error.reason,
+                          "auto_retry": False, **error.details}, ensure_ascii=False))
+        return 1
+
+
+if __name__ == "__main__":
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
+    sys.exit(main())

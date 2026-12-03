@@ -1,0 +1,6 @@
+{
+  "macos_bundle_id" : "com.meitu.action",
+  "macos_team_id" : "PK4EEXA626",
+  "schema_version" : 1,
+  "windows_certificate_sha256" : [ "672e6fb21adff5583b8676d07d4af561be79afc7e967da532cf6dc4e6e17668e" ]
+}

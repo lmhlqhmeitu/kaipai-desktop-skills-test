@@ -1,0 +1,2 @@
+# Preserve release bytes used by skills/manifest.json.
+/skills/** -text
