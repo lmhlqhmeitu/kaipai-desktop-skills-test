@@ -41,7 +41,7 @@ KAIPAI_NATIVE_CLIENT、$clientPath、$helper 均指当前环境真实绝对路�
 
 ## 兼容规则与发行
 
-- 版本、Schema 与命令契约集中在 compatibility.json，基线为 1.1.80 / Schema 1，并要求原生安全能力。后续正式客户端须继续通过能力握手；可新增命令，必需命令及写入模式不能缺失或改变。
+- 版本、Schema 与命令契约集中在 compatibility.json，基线为 1.1.90 / Schema 1，并要求原生安全能力。后续正式客户端须继续通过能力握手；可新增命令，必需命令及写入模式不能缺失或改变。
 - 不自动接受预发布版本或未知 Schema，不从云端 npm 包版本、分支名或同名 EXE 推断兼容。技能不自动升级或降级客户端。
 - npm meitu-kaipai-cli 的 auth、contracts、会话、上传和字幕参数不适用于此原生 CLI。本技能不读取 ~/.kaipai 云端凭据，也不调用其 ensure-cli.mjs。
 - App 内嵌发行 `kaipai-one-click-pack` 和 `kaipai-dynamic-subtitle` 两个独立技能，每份完整携带 SKILL.md、scripts/ 和 references/；它们在打包时复用本目录的工具和参考文件，不依赖相邻技能或源码仓库。Windows 与 macOS 官网包自动注册到当前用户的官方技能目录；DMG 拖拽后首次正常启动补注册。App Store 不自动注册，详见项目 `docs/kaipai-cli.md`；发行技能在脱离仓库时不要求读取该项目文档。
