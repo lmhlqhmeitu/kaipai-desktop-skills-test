@@ -352,7 +352,8 @@ def locate(client=None, timeout=15, env=None, platform=None, development_sha256=
             path = native_path(candidate, platform)
             file_version = windows_file_version(path) if platform == "win32" else None
             if file_version is not None and file_version < version_tuple(manifest["minimum_client_version"]):
-                raise ContractError("client_version_incompatible", client_version=".".join(map(str, file_version)))
+                raise ContractError("client_version_incompatible", client_version=".".join(map(str, file_version)),
+                                    minimum=manifest["minimum_client_version"])
             identity = verify_publisher(path, platform, max(0.01, deadline - time.monotonic()), development_sha256)
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -366,8 +367,12 @@ def locate(client=None, timeout=15, env=None, platform=None, development_sha256=
             rejected.append({"client": str(candidate), "reason": error.reason})
             if explicit is not None or (len(candidates) == 1 and error.details.get("verification_context") == "codex_seatbelt"):
                 raise
+            if platform == "win32" and len(candidates) == 1:
+                # 已定位客户端时保留真实拒绝原因及版本，避免宿主误当成未安装而另找程序。
+                raise ContractError(error.reason, **error.details, candidates=rejected) from None
     if not ready:
-        raise ContractError("native_client_not_found", candidates=rejected)
+        raise ContractError("native_clients_rejected" if platform == "win32" else "native_client_not_found",
+                            candidates=rejected)
     if len(ready) != 1:
         raise ContractError("native_client_ambiguous", candidates=[str(item[0]) for item in ready])
     path, capabilities, identity = ready[0]
@@ -399,9 +404,14 @@ def inspect_result(payload, command, task_id, exit_code, expected_output=None, q
             summary["diagnostic"] = {key: diagnostic[key] for key in ("schema_version", "category", "phase", "next_action",
                 "retry_after_recovery", "preserve_task_id", "do_not_repeat_consumption", "sdk_error_code", "sdk_error_subcode",
                 "reason", "started_with_hardware", "fell_back_to_software", "used_software_encode", "workspace_free_bytes",
-                "fallback_error_code", "fallback_error_subcode", "service_error_code")
+                "fallback_error_code", "fallback_error_subcode", "service_error_code", "process_id")
                 if key in diagnostic and isinstance(diagnostic[key], (str, bool, int))}
-    for key in ("quota_status", "error", "draft_id", "draft_revision", "output"):
+            stage = diagnostic.get("pack_failure_stage")
+            if stage in ("prepare", "task_create", "task_poll", "formula_parse", "download", "apply"):
+                summary["diagnostic"]["pack_failure_stage"] = stage
+                if type(diagnostic.get("pack_error_code")) is int:
+                    summary["diagnostic"]["pack_error_code"] = diagnostic["pack_error_code"]
+    for key in ("task_status", "quota_status", "error", "draft_id", "draft_revision", "output"):
         if isinstance(payload.get(key), str):
             summary[key] = payload[key]
     # 只说明原生客户端可显示的固定窗口，不执行回执参数，也不据此重试核销。
@@ -432,6 +442,15 @@ def inspect_result(payload, command, task_id, exit_code, expected_output=None, q
                        "TIMEOUT": 6, "CANCELLED": 7, "DRAFT_BUSY": 8, "TASK_BUSY": 9, "INTERNAL": 10}
         if not isinstance(error, str) or error not in known_exits or known_exits[error] != exit_code:
             return stop("error_contract_mismatch")
+        # 业务入口在发布者/资源校验失败时统一返回 INTERNAL；仅采纳原生实现的固定原因。
+        trust = payload.get("client_trust")
+        if error == "INTERNAL" and isinstance(trust, dict) and trust.get("ok") is False:
+            reason = trust.get("error")
+            if reason in ("publisher_verification_failed", "publisher_policy_unconfigured",
+                          "publisher_verifier_unavailable", "publisher_verification_timeout",
+                          "compiled_manifest_mismatch", "packaged_skill_integrity_failed",
+                          "signed_app_bundle_required", "client_path_invalid"):
+                return stop(reason, "blocked")
         if error == "NOT_LOGGED_IN":
             if (payload.get("dry_run") is True or payload.get("quota_status") == "settled"
                     or payload.get("artifact_confirmed") is True or payload.get("task_status") == "completed"
@@ -463,12 +482,50 @@ def inspect_result(payload, command, task_id, exit_code, expected_output=None, q
         if payload.get("dry_run") or payload["runtime_integrity"].get("publisher_verified") is not True:
             return stop("native_trust_not_enforced")
         return dict(summary, ok=True, state="query_completed")
+    if command == "draft list":
+        items = payload.get("items")
+        match = payload.get("match")
+        if (payload.get("task_id") != task_id or not isinstance(items, list)
+                or type(payload.get("count")) is not int or payload["count"] != len(items)
+                or match not in ("none", "exact", "ambiguous", "partial", "recent")):
+            return stop("draft_catalog_invalid")
+        for item in items:
+            if (not isinstance(item, dict)
+                    or not all(isinstance(item.get(key), str) and item[key] for key in ("draft_id", "name", "updated_at"))
+                    or type(item.get("duration_ms")) is not int or item["duration_ms"] < 0):
+                return stop("draft_catalog_invalid")
+        if (len({item["draft_id"] for item in items}) != len(items)
+                or (match == "exact" and len(items) != 1) or (match == "none" and items)
+                or (match == "ambiguous" and len(items) < 2) or (match == "partial" and not items)):
+            return stop("draft_catalog_invalid")
+        return dict(summary, ok=True, state="query_completed", match=match, items=items)
     if payload.get("dry_run") is True:
         return dict(summary, ok=True, state="validated")
     if command == "diagnose":
         snapshot = payload.get("task_snapshot")
         if not isinstance(snapshot, dict) or snapshot.get("task_id") != task_id or snapshot.get("artifact_revalidated") is not False:
             return stop("diagnostic_contract_mismatch")
+        if "bundle" in payload:
+            bundle = payload["bundle"]
+            if not isinstance(bundle, dict) or bundle.get("task_id") != task_id or not isinstance(bundle.get("path"), str):
+                return stop("diagnostic_bundle_invalid")
+            path = Path(bundle["path"])
+            files = bundle.get("files")
+            allowed = {"manifest.json", "diagnostic.json", "result-summary.json", "log-events.json", "session-tail.log"}
+            if (not isinstance(files, list) or not all(isinstance(f, str) and f in allowed for f in files)
+                    or len(files) != len(set(files)) or not {"manifest.json", "diagnostic.json"}.issubset(files)
+                    or bundle.get("log_status") not in ("not_matched", "task_matched", "user_selected")
+                    or bundle.get("raw_log_included") is not ("session-tail.log" in files)
+                    or type(bundle.get("log_truncated")) is not bool
+                    or not path.is_absolute() or path.name != f"kaipai-{task_id}.zip"
+                    or not path.parent.name.startswith("kaipai-support-")):
+                return stop("diagnostic_bundle_invalid")
+            try:
+                if path.parent.is_symlink() or path.is_symlink() or not path.is_file() or not path.stat().st_size:
+                    return stop("diagnostic_bundle_invalid")
+            except (OSError, RuntimeError, ValueError):
+                return stop("diagnostic_bundle_invalid")
+            summary["bundle"] = {key: bundle[key] for key in ("path", "files", "log_status", "raw_log_included", "log_truncated")}
         return dict(summary, ok=True, state="query_completed", task_snapshot=snapshot)
     if command.startswith("skills "):
         registration = payload.get("skill_registration")
@@ -484,9 +541,12 @@ def inspect_result(payload, command, task_id, exit_code, expected_output=None, q
             or not isinstance(payload.get("draft_id"), str) or not payload["draft_id"]
             or not REVISION.fullmatch(str(payload.get("draft_revision", "")))):
         return stop("draft_receipt_incomplete")
-    if command in ("subtitle apply", "one_click_pack"):
-        if command == "subtitle apply" and payload.get("draft_saved") is not True:
+    if command in ("subtitle apply", "subtitle create", "one_click_pack"):
+        if command in ("subtitle apply", "subtitle create") and payload.get("draft_saved") is not True:
             return stop("draft_not_saved")
+        # 仅成功保存后向用户交付草稿箱显示名；旧回执可以没有名称。
+        if isinstance(payload.get("name"), str) and payload["name"].strip():
+            summary["name"] = payload["name"]
         return dict(summary, ok=True, state="draft_saved")
     output = payload.get("output")
     if command != "export" or not isinstance(output, str) or not Path(output).is_absolute():
@@ -516,7 +576,8 @@ def main(argv=None):
     reader = modes.add_parser("result")
     reader.add_argument("--file", required=True)
     reader.add_argument("--stdout-file")
-    reader.add_argument("--command", choices=list(load_manifest()["commands"]), required=True)
+    # 名称查询为可选能力，旧客户端仍可用已知 ID 编辑和导出。
+    reader.add_argument("--command", choices=[*load_manifest()["commands"], "draft list", "subtitle create"], required=True)
     reader.add_argument("--task-id", required=True)
     reader.add_argument("--exit-code", type=int, required=True)
     reader.add_argument("--expected-output")
