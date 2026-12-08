@@ -9,6 +9,8 @@ from pathlib import Path
 import plistlib
 from xml.parsers.expat import ExpatError
 import re
+import secrets
+import selectors
 import subprocess
 import stat
 import sys
@@ -93,7 +95,7 @@ def check_minimum_version(version, manifest):
         raise ContractError("client_version_incompatible", client_version=version, minimum=minimum)
 
 
-def validate_capabilities(payload, manifest):
+def validate_capabilities(payload, manifest, app_store=False):
     """用版本、原生命令目录和写入模式共同识别，不能仅信任 kaipai 同名入口。"""
     if (payload.get("ok") is not True or payload.get("command") != "capabilities"
             or payload.get("cli_name") != "kaipai"):
@@ -103,11 +105,30 @@ def validate_capabilities(payload, manifest):
         if type(payload.get(field)) is not int or payload[field] != manifest[field]:
             raise ContractError("schema_incompatible", field=field)
     security = payload.get("security", {})
-    if not isinstance(security, dict) or any(security.get(key) is not True for key in manifest.get("required_security", [])):
-        raise ContractError("native_security_contract_required")
-    if manifest.get("required_security") and (not isinstance(payload.get("runtime_integrity"), dict)
-                                               or payload["runtime_integrity"].get("manifest_matches_binary") is not True):
+    integrity = payload.get("runtime_integrity")
+    required = manifest.get("required_security", [])
+    if app_store:
+        # 仅对已由系统验证为商店签名的包启用。当前进程还须以同一渠道独立确认自身身份。
+        trust = integrity.get("client_trust") if isinstance(integrity, dict) else None
+        if (not isinstance(trust, dict) or trust.get("ok") is not True
+                or trust.get("publisher_verified") is not True or trust.get("channel") != "mac_app_store"
+                or integrity.get("publisher_verified") is not True):
+            details = {}
+            if isinstance(trust, dict) and trust.get("error") in ("compiled_manifest_mismatch", "publisher_verification_failed",
+                                                                  "publisher_policy_unconfigured", "app_sandbox_required"):
+                details["client_trust_error"] = trust["error"]
+            raise ContractError("native_trust_not_enforced", **details)
+        embedded = ("compiled_skill_manifest", "automatic_skill_recovery")
+        if (not isinstance(security, dict) or any(security.get(key) is not False for key in embedded)
+                or integrity.get("manifest_matches_binary") is not False):
+            raise ContractError("native_resources_incompatible")
+        if security.get("native_publisher_verification") is not True or security.get("desktop_export_billing") is not True:
+            raise ContractError("native_security_contract_required")
+        required = [key for key in required if key not in embedded]
+    elif required and (not isinstance(integrity, dict) or integrity.get("manifest_matches_binary") is not True):
         raise ContractError("native_resources_incompatible")
+    if not isinstance(security, dict) or any(security.get(key) is not True for key in required):
+        raise ContractError("native_security_contract_required")
     commands = payload.get("commands")
     if not isinstance(commands, list) or any(not isinstance(item, dict) for item in commands):
         raise ContractError("command_catalog_invalid")
@@ -116,6 +137,10 @@ def validate_capabilities(payload, manifest):
         raise ContractError("command_catalog_invalid")
     catalog = dict(zip(names, commands))
     for name, mode in manifest["commands"].items():
+        if app_store and name in ("skills status", "skills repair", "skills enable", "skills disable"):
+            if name in catalog:
+                raise ContractError("command_incompatible", command=name)
+            continue
         item = catalog.get(name, {})
         if (item.get("draft_write_mode") != mode or type(item.get("input_schema_version")) is not int
                 or item["input_schema_version"] != manifest["input_schema_version"]
@@ -169,19 +194,42 @@ def verify_publisher(path, platform, timeout, development_sha256=None):
     if policy.get("schema_version") != 1:
         raise ContractError("publisher_policy_invalid")
     env = None
+    app_store = False
+    deadline = time.monotonic() + timeout
     if platform == "darwin":
         team = policy.get("macos_team_id")
         identifier = policy.get("macos_bundle_id")
-        if not isinstance(team, str) or not re.fullmatch(r"[A-Z0-9]{10}", team) or identifier != "com.meitu.action":
+        if team != "PK4EEXA626" or identifier != "com.meitu.action":
             raise ContractError("publisher_policy_invalid")
         bundle = path.parents[2]
         if bundle.suffix.lower() != ".app" or path != bundle / "Contents/MacOS/Kaipai":
             raise ContractError("signed_app_bundle_required")
-        requirement = ('anchor apple generic and identifier "com.meitu.action" and '
-                       'certificate leaf[subject.OU] = "' + team + '" and '
-                       'certificate leaf[field.1.2.840.113635.100.6.1.13] exists')
+        base = 'anchor apple generic and identifier "com.meitu.action" and '
+        team_requirement = 'certificate leaf[subject.OU] = "' + team + '"'
+        website = base + team_requirement + ' and certificate leaf[field.1.2.840.113635.100.6.1.13] exists'
+        store = (base + 'entitlement["com.apple.security.app-sandbox"] exists and '
+                 '(certificate leaf[field.1.2.840.113635.100.6.1.9] exists or (' + team_requirement
+                 + ' and (certificate leaf[field.1.2.840.113635.100.6.1.7] exists or '
+                 'certificate leaf[field.1.2.840.113635.100.6.1.4] exists)))')
+        # entitlement 只选择待验证的策略。商店身份必须同时通过整包验签，沙盒值须为布尔 true。
+        try:
+            with tempfile.TemporaryFile() as claims:
+                shown = subprocess.run(["/usr/bin/codesign", "-d", "--entitlements", ":-", str(bundle)],
+                                       stdin=subprocess.DEVNULL, stdout=claims, stderr=subprocess.DEVNULL,
+                                       timeout=timeout, shell=False)
+                claims.seek(0)
+                data = claims.read(MAX_JSON_BYTES + 1)
+                if shown.returncode == 0 and 0 < len(data) <= MAX_JSON_BYTES:
+                    entitlements = plistlib.loads(data)
+                    app_store = isinstance(entitlements, dict) and entitlements.get("com.apple.security.app-sandbox") is True
+        except (plistlib.InvalidFileException, ExpatError, ValueError, OverflowError, RecursionError):
+            app_store = False
+        except subprocess.TimeoutExpired:
+            raise ContractError("publisher_verification_timeout") from None
+        except OSError:
+            raise ContractError("publisher_verifier_unavailable") from None
         command = ["/usr/bin/codesign", "--verify", "--deep", "--strict", "--all-architectures",
-                   "-R=" + requirement, str(bundle)]
+                   "-R=" + (store if app_store else website), str(bundle)]
     elif platform == "win32":
         pins = policy.get("windows_certificate_sha256")
         if not isinstance(pins, list) or not pins or any(not isinstance(pin, str) or not REVISION.fullmatch(pin) for pin in pins):
@@ -211,7 +259,13 @@ def verify_publisher(path, platform, timeout, development_sha256=None):
         raise ContractError("platform_unsupported")
     try:
         checked = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                 stderr=subprocess.DEVNULL, shell=False, timeout=timeout, env=env)
+                                 stderr=subprocess.DEVNULL, shell=False, timeout=max(0.01, deadline - time.monotonic()), env=env)
+        if app_store and checked.returncode == 3:
+            # Developer ID 发行也可能设置沙盒。此时必须通过完整官网策略，并执行官网能力契约。
+            app_store = False
+            command[-2] = "-R=" + website
+            checked = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                     stderr=subprocess.DEVNULL, shell=False, timeout=max(0.01, deadline - time.monotonic()))
     except subprocess.TimeoutExpired:
         raise ContractError("publisher_verification_timeout") from None
     except OSError:
@@ -223,7 +277,7 @@ def verify_publisher(path, platform, timeout, development_sha256=None):
             raise ContractError("publisher_verification_failed", verification_context="codex_seatbelt",
                                 candidate_bundle=str(bundle))
         raise ContractError("publisher_verification_failed")
-    return {"mode": "publisher", "publisher_verified": True}
+    return {"mode": "publisher", "publisher_verified": True, **({"channel": "mac_app_store"} if app_store else {})}
 
 
 def installed_windows_clients():
@@ -325,7 +379,47 @@ def discover_candidates(platform, env):
     return result
 
 
-def probe(path, manifest, timeout):
+def probe_app_store(path, manifest, timeout):
+    # 原子结果文件可能不在商店沙盒的可写范围。SDK 在 stdout 是普通文件时会写入日志，
+    # 所以使用独立管道，并限定字节、时间和任务号，超限或混合输出均不接受。
+    task_id = secrets.token_hex(8)
+    deadline = time.monotonic() + timeout
+    args = [str(path), "--cli", "capabilities", "--json", "--task-id", task_id]
+    data = bytearray()
+    try:
+        with subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as process:
+            try:
+                with selectors.DefaultSelector() as events:
+                    events.register(process.stdout, selectors.EVENT_READ)
+                    while True:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0 or not events.select(remaining):
+                            raise ContractError("probe_timeout")
+                        block = os.read(process.stdout.fileno(), min(65536, MAX_JSON_BYTES + 1 - len(data)))
+                        if not block:
+                            break
+                        data.extend(block)
+                        if len(data) > MAX_JSON_BYTES:
+                            raise ContractError("json_too_large")
+                code = process.wait(timeout=max(0, deadline - time.monotonic()))
+            finally:
+                if process.poll() is None:
+                    process.kill()
+    except subprocess.TimeoutExpired:
+        raise ContractError("probe_timeout") from None
+    except OSError as error:
+        raise ContractError("probe_failed", errno=error.errno) from None
+    if code:
+        raise ContractError("probe_failed", process_exit_code=code)
+    payload = decode_json(data)
+    if payload.get("task_id") != task_id:
+        raise ContractError("task_id_mismatch")
+    return validate_capabilities(payload, manifest, app_store=True)
+
+
+def probe(path, manifest, timeout, app_store=False):
+    if app_store:
+        return probe_app_store(path, manifest, timeout)
     # SDK 的全局初始化/退出日志可能先于日志桥污染 stdout。握手只读取原生 CLI
     # 原子交付的独立结果文件，不从日志里截取 JSON，也不持久化 SDK 原始输出。
     with tempfile.TemporaryDirectory(prefix="kp_probe_") as directory:
@@ -351,12 +445,14 @@ def probe(path, manifest, timeout):
         return validate_capabilities(read_json(result_file), manifest)
 
 
-def locate(client=None, timeout=15, env=None, platform=None, development_sha256=None):
+def locate(client=None, timeout=None, env=None, platform=None, development_sha256=None):
     platform = platform or sys.platform
     if platform not in ("win32", "darwin"):
         raise ContractError("platform_unsupported")
     if development_sha256 is not None and client is None:
         raise ContractError("explicit_development_client_required")
+    if timeout is None:
+        timeout = 45 if platform == "darwin" else 15
     manifest = load_manifest()
     env = os.environ if env is None else env
     explicit = client if client is not None else env.get("KAIPAI_NATIVE_CLIENT") or None
@@ -393,7 +489,8 @@ def locate(client=None, timeout=15, env=None, platform=None, development_sha256=
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise ContractError("probe_timeout")
-            capabilities = probe(path, manifest, min(15, remaining))
+            app_store = identity.get("channel") == "mac_app_store"
+            capabilities = probe(path, manifest, min(30 if app_store else 15, remaining), app_store)
             if (identity.get("publisher_verified") is True
                     and capabilities.get("runtime_integrity", {}).get("publisher_verified") is not True):
                 raise ContractError("native_trust_not_enforced")
@@ -409,8 +506,7 @@ def locate(client=None, timeout=15, env=None, platform=None, development_sha256=
                 # 已定位客户端时保留真实拒绝原因及版本，避免宿主误当成未安装而另找程序。
                 raise ContractError(error.reason, **error.details, candidates=rejected) from None
     if not ready:
-        raise ContractError("native_clients_rejected",
-                            candidates=rejected)
+        raise ContractError("native_clients_rejected", candidates=rejected)
     if len(ready) != 1:
         raise ContractError("native_client_ambiguous", candidates=[str(item[0]) for item in ready])
     path, capabilities, identity = ready[0]
@@ -418,11 +514,11 @@ def locate(client=None, timeout=15, env=None, platform=None, development_sha256=
             "client_version": capabilities["client_version"], "schema_version": capabilities["schema_version"],
             "client_identity": identity,
             "entry": {"command": str(path), "args": ["--cli"]},
-            "login_entry": {"command": str(path), "args": [LOGIN_URL]},
+            "login_entry": None if identity.get("channel") == "mac_app_store" else {"command": str(path), "args": [LOGIN_URL]},
             "commands": [item["name"] for item in capabilities["commands"]]}
 
 
-def inspect_result(payload, command, task_id, exit_code, expected_output=None, query=False):
+def inspect_result(payload, command, task_id, exit_code, expected_output=None, query=False, app_store=False):
     """回执和退出码共同决定结果；任何未知状态均不授权自动重试。"""
     task_id = task_id.lower()
     summary = {"ok": False, "state": "unknown", "auto_retry": False,
@@ -432,7 +528,7 @@ def inspect_result(payload, command, task_id, exit_code, expected_output=None, q
 
     if payload.get("command") != command or type(payload.get("ok")) is not bool:
         return stop("result_contract_mismatch")
-    if "task_id" in payload and payload["task_id"] != task_id:
+    if ("task_id" in payload or app_store) and payload.get("task_id") != task_id:
         return stop("task_id_mismatch")
     diagnostic = payload.get("diagnostic")
     if isinstance(diagnostic, dict) and diagnostic.get("schema_version") == 1:
@@ -523,10 +619,10 @@ def inspect_result(payload, command, task_id, exit_code, expected_output=None, q
         return stop("dry_run_invalid")
     if command == "capabilities":
         try:
-            validate_capabilities(payload, load_manifest())
+            validate_capabilities(payload, load_manifest(), app_store)
         except ContractError as error:
             failure = stop(error.reason)
-            if error.reason == "client_version_incompatible":
+            if error.reason in ("client_version_incompatible", "native_trust_not_enforced"):
                 failure.update(error.details)
             return failure
         if payload.get("dry_run") or payload["runtime_integrity"].get("publisher_verified") is not True:
@@ -622,10 +718,11 @@ def main(argv=None):
     locator = modes.add_parser("locate")
     locator.add_argument("--client")
     locator.add_argument("--development-client-sha256")
-    locator.add_argument("--timeout", type=float, default=15)
+    locator.add_argument("--timeout", type=float)
     reader = modes.add_parser("result")
     reader.add_argument("--file", required=True)
     reader.add_argument("--stdout-file")
+    reader.add_argument("--client")
     # 名称查询为可选能力，旧客户端仍可用已知 ID 编辑和导出。
     reader.add_argument("--command", choices=[*load_manifest()["commands"], "draft list", "subtitle create"], required=True)
     reader.add_argument("--task-id", required=True)
@@ -635,7 +732,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         if args.mode == "locate":
-            if not 0 < args.timeout <= 60:
+            if args.timeout is not None and not 0 < args.timeout <= 60:
                 raise ContractError("timeout_invalid")
             result = locate(args.client, args.timeout, development_sha256=args.development_client_sha256)
         else:
@@ -650,8 +747,14 @@ def main(argv=None):
                 # 仅接受完整单个 JSON；禁止从混合 SDK 日志中猜测或截取成功回包。
                 payload = read_json(args.stdout_file)
                 source = "stdout_file"
+            app_store = False
+            if args.client:
+                if args.command != "capabilities" or sys.platform != "darwin":
+                    raise ContractError("result_arguments_invalid")
+                identity = verify_publisher(native_path(args.client, sys.platform), sys.platform, 45)
+                app_store = identity.get("channel") == "mac_app_store"
             result = inspect_result(payload, args.command, args.task_id, args.exit_code,
-                                    args.expected_output, args.query)
+                                    args.expected_output, args.query, app_store)
             result["result_source"] = source
         print(json.dumps(result, ensure_ascii=False, allow_nan=False))
         return 0 if result["ok"] else 1
