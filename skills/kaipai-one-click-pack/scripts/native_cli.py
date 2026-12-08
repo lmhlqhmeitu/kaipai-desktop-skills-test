@@ -379,7 +379,30 @@ def discover_candidates(platform, env):
     return result
 
 
+def check_app_store_launch_context():
+    """在当前进程内查询 macOS 策略；被禁止重复初始化时不要启动商店客户端。"""
+    import ctypes
+
+    # 只读查询可能随系统版本变化。错误和不确定结果都不能当作允许，
+    # 也不能把宿主的权限状态解释成已通过原生能力握手。
+    try:
+        api = ctypes.CDLL("/usr/lib/libsandbox.1.dylib").sandbox_check
+        api.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int]
+        api.restype = ctypes.c_int
+        sandboxed = api(os.getpid(), None, 0)
+        if sandboxed == 0:
+            return
+        reinit = api(os.getpid(), b"forbidden-sandbox-reinit", 0) if sandboxed == 1 else -1
+    except (AttributeError, OSError):
+        reinit = -1
+    if reinit == 0:
+        return
+    reason = "app_store_sandbox_reinit_denied" if reinit == 1 else "app_store_launch_context_unknown"
+    raise ContractError(reason, phase="launch_preflight", channel="mac_app_store", client_started=False)
+
+
 def probe_app_store(path, manifest, timeout):
+    check_app_store_launch_context()
     # 原子结果文件可能不在商店沙盒的可写范围。SDK 在 stdout 是普通文件时会写入日志，
     # 所以使用独立管道，并限定字节、时间和任务号，超限或混合输出均不接受。
     task_id = secrets.token_hex(8)
@@ -500,6 +523,8 @@ def locate(client=None, timeout=None, env=None, platform=None, development_sha25
             if error.reason == "client_version_incompatible":
                 rejection.update(error.details)
             rejected.append(rejection)
+            if error.reason in ("app_store_sandbox_reinit_denied", "app_store_launch_context_unknown"):
+                raise
             if explicit is not None or (len(candidates) == 1 and error.details.get("verification_context") == "codex_seatbelt"):
                 raise
             if len(candidates) == 1:

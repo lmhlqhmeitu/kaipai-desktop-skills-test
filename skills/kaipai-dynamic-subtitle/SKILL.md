@@ -17,6 +17,8 @@ description: 使用本机开拍桌面客户端查询动态字幕配方，从本�
 
 ## 定位客户端
 
+macOS 上执行商店版时必须先通过本技能定位工具的启动检查。在受限宿主中遇到 `app_store_sandbox_reinit_denied` 或 `app_store_launch_context_unknown`，本次任务停在握手之前。不可直接启动开拍重试或改用 GUI。见[商店客户端接入](references/platform.md#mac-app-store-客户端)。
+
 有 Python 3.8+ 时运行本技能目录内的 `scripts/native_cli.py locate`；没有 Python 时按接入文档验证原生绝对路径。安装时的 `references/installed-client.json` 提供当前 App 的位置，仍须通过 `capabilities` 核对[兼容契约](references/compatibility.json)。定位返回 `client_version_incompatible` 时，向用户说明已安装版本（`client_version`）和最低版本（`minimum`），提示升级后再试，并结束本次操作。
 
 沿用定位回包的 `entry.command` 和 `entry.args`，使用独立参数数组调用。原生程序需要 `--cli`，自带包装器已经添加；不能混用同名 npm 云端 CLI 的登录、会话或字幕参数。

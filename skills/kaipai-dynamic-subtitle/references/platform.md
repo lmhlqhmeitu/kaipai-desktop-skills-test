@@ -4,7 +4,7 @@
 
 客户端必须实际包含原生 CLI；Agent 能在同一台电脑读取素材、执行程序、写输出和显示登录窗口。客户端来源不限渠道。WSL、远程 SSH 或云端技能目录不能直接视为 Windows/macOS 本机环境。
 
-辅助工具需要 Python 3.8+，仅用标准库；它不是开拍 CLI 的运行依赖。没有 Python 时走下方手动验证，不自动安装 Python、Node、npm 或云端 CLI。
+辅助工具需要 Python 3.8+，仅用标准库；它不是开拍 CLI 的运行依赖。没有 Python 时，Windows 和 macOS 官网包可走下方手动验证，macOS 商店包停止，不自动安装 Python、Node、npm 或云端 CLI。
 
 ### Windows 会话回收
 
@@ -43,13 +43,15 @@ KAIPAI_NATIVE_CLIENT、$clientPath、$helper 均指当前环境真实绝对路�
 
 ## Mac App Store 客户端
 
+两项技能共用同一套启动检查。定位器先验证发布者，再读取当前 macOS 进程的沙盒策略。策略禁止子进程重新初始化商店沙盒时返回 `app_store_sandbox_reinit_denied`；查询不可用时返回 `app_store_launch_context_unknown`。两者都带有 `client_started: false`，没有提交任务，也没有可用于业务的入口。向用户报告当前宿主无法启动商店 CLI，然后结束。不要改用裸命令、其他启动器或电脑操控，不要更改宿主的安全设置。即使宿主有命令审批，批准执行与能够初始化第二个沙盒也是两个条件。切换执行环境后须重新定位；业务命令只能在通过握手的执行环境中运行。
+
 当定位结果的 `client_identity.channel` 为 `mac_app_store`，使用本次已验证的商店客户端。必须有原生发布者验证、桌面端导出计费及业务命令，两项内嵌技能能力均应为 false，命令目录中没有四项技能维护命令。两层验签均须成功。原生握手的 `runtime_integrity.client_trust` 须含 `ok: true`、`publisher_verified: true` 和 `channel: mac_app_store`，外层 `publisher_verified` 也须为 true。签名通过但握手未满足时停止。商店版无需内嵌 skill 清单。
 
 商店握手用 `--cli capabilities --json --task-id <本次任务号>`，Agent 用管道捕获 stdout，再将收到的字节写入新文件。直接将客户端 stdout 重定向到普通文件可能混入 SDK 日志。仅接受完整的单个 JSON、匹配的任务号和实际客户端退出码。业务输入、输出和结果文件使用开拍沙盒可访问的目录，例如已授权的影片目录。若回执路径不可写，按本次错误处理；不要重复提交可能已经开始的任务。需要登录或购买时，由用户在商店客户端完成。
 
 ## 无 Python 的直接验证
 
-macOS 先读取候选 App 的 `Contents/Info.plist`，确认 `CFBundleIdentifier` 为 `com.meitu.action`，将 `CFBundleShortVersionString` 按三个数值分段与兼容契约的最低版本比较。低于要求时向用户说明两个版本并停止，无需启动客户端。其余候选先按下方发布者验证核验整个安装包。只有成功才使用已验证的原生绝对路径，运行 Kaipai.exe --cli capabilities --result-file <新的结果绝对路径>；PowerShell 使用 & 调用。macOS 官网版对应应用包内 Contents/MacOS/Kaipai --cli capabilities --result-file <新的结果绝对路径>。商店版按上方专节捕获 stdout。SDK 在启动或退出阶段可能污染 stdout，能力判断应读取本次结果文件，不截取混合日志中的 JSON。
+macOS 商店包必须使用上述带启动检查的定位工具，工具不可用时停止。其余 macOS 候选先读取 App 的 `Contents/Info.plist`，确认 `CFBundleIdentifier` 为 `com.meitu.action`，将 `CFBundleShortVersionString` 按三个数值分段与兼容契约的最低版本比较。低于要求时向用户说明两个版本并停止，无需启动客户端。其余候选先按下方发布者验证核验整个安装包。只有成功才使用已验证的原生绝对路径，运行 Kaipai.exe --cli capabilities --result-file <新的结果绝对路径>；PowerShell 使用 & 调用。macOS 官网版对应应用包内 Contents/MacOS/Kaipai --cli capabilities --result-file <新的结果绝对路径>。SDK 在启动或退出阶段可能污染 stdout，能力判断应读取本次结果文件，不截取混合日志中的 JSON。
 
 同时核对退出码 0、单个 JSON 对象的 ok: true、command: capabilities、cli_name: kaipai，以及 [compatibility.json](compatibility.json) 中的最低版本、两个 Schema 版本、对应渠道的全部必需命令及各自 draft_write_mode；命令还须具备 input_schema。无法可靠确认时停止，不执行真实编辑。
 
@@ -75,7 +77,7 @@ Windows 指纹在构建时由 CI 注入；空白策略返回 `publisher_policy_u
 
 ## Codex 沙盒验签
 
-macOS 的 Codex 沙盒有时无法访问信任服务，完好的 App 和签名损坏的 App 都可能返回 `publisher_verification_failed`。定位失败且含 `verification_context: codex_seatbelt` 时，候选尚未执行。没有 Python、但宿主明确为 macOS Codex 沙盒时，也可用所选安装包的绝对路径从第 1 步开始。这些操作由 Codex 在当前对话内按顺序完成。
+macOS 的 Codex 沙盒有时无法访问信任服务，完好的 App 和签名损坏的 App 都可能返回 `publisher_verification_failed`。定位失败且含 `verification_context: codex_seatbelt` 时，候选尚未执行。没有 Python、但宿主明确为 macOS Codex 沙盒时，也可用所选安装包的绝对路径从第 1 步开始。这些操作仅适用于官网包。商店包仍须在实际执行环境中通过上面的启动检查，验签成功不能代替检查。
 
 1. 用 Codex 的单次命令审批申请**只读系统验签**。将下面的校验器和完整要求作为固定参数，最后一个参数传本次 `candidate_bundle` 的绝对路径。核对它与所选安装路径一致，路径作为单独参数处理。审批范围仅此条命令，不申请持久前缀或 Python、shell 的通用权限。
 
