@@ -14,7 +14,7 @@ npx --yes skills@1.10.0 add "仓库地址" --skill "*" --agent codex --copy --ye
 
 在同一项目中打开 Codex，发送「用开拍列出可用的动态字幕配方」，即可查看可选样式。
 
-macOS 商店版配合 WorkBuddy 使用时，可以从[测试版下载和安装说明](https://github.com/lmhlqhmeitu/kaipai-desktop-skills-test/releases/tag/workbuddy-v0.3.9)连接开拍。该连接器适用于 Apple Silicon Mac；已安装技能的用户可在 WorkBuddy 中添加发布页提供的 MCP 配置，保留默认权限。
+Apple Silicon Mac 上的 WorkBuddy 用户首次连接商店版开拍时，可按[测试版安装说明](https://github.com/lmhlqhmeitu/kaipai-desktop-skills-test/releases/tag/workbuddy-v0.3.10)添加并信任 `kaipai-desktop`。已有该连接时，升级只需用同一发布版本的两个完整技能目录替换 `~/.workbuddy/skills/` 下对应的副本，保留已有连接和信任设置。请先备份自行修改过的技能。
 
 ## 技能列表
 

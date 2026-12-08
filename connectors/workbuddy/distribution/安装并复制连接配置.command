@@ -2,4 +2,6 @@
 set -eu
 cd -- "${0:A:h}"
 config="$(./kaipai-workbuddy --prepare-workbuddy)"
-printf '%s' "$config" | /usr/bin/pbcopy
+if [[ -n "$config" ]]; then
+  printf '%s' "$config" | /usr/bin/pbcopy
+fi

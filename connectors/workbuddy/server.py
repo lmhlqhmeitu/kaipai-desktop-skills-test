@@ -65,15 +65,18 @@ if __name__ == "__main__":
     parser.add_argument("--media", action="store_true")
     parser.add_argument("--workbuddy-config", action="store_true")
     parser.add_argument("--prepare-workbuddy", action="store_true")
+    parser.add_argument("--update-workbuddy-skills", action="store_true")
     parser.add_argument("--test-pack-id")
     parser.add_argument("--test-subtitle-id")
     args = parser.parse_args()
-    if args.workbuddy_config or args.prepare_workbuddy:
+    if args.workbuddy_config or args.prepare_workbuddy or args.update_workbuddy_skills:
         binary = Path(sys.executable).resolve()
-        if args.prepare_workbuddy:
+        if args.prepare_workbuddy or args.update_workbuddy_skills:
             if not getattr(sys, "frozen", False) or sys.platform != "darwin":
                 parser.error("requires packaged macOS executable")
-            binary = prepare(binary, root / "skills", Path.home().resolve())
+            binary = prepare(binary, root / "skills", Path.home().resolve(), skills_only=args.update_workbuddy_skills)
+            if binary is None:
+                sys.exit(0)
         command = str(binary)
         argv = ["--media"] if getattr(sys, "frozen", False) else ["-IB", str(Path(__file__).resolve()), "--media"]
         print(json.dumps({"mcpServers": {"kaipai-desktop": {"type": "stdio", "command": command,

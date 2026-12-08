@@ -23,7 +23,7 @@
 `build_macos.py` 构建运行程序并校验嵌入技能的 SHA-256。
 `package_connector.py --binary <运行程序> --output <空目录> --asset-base <固定版本的HTTPS发布目录>` 同时生成独立的 `mcp.json` 和以下三项交付物。`mcp.json` 可直接用在 WorkBuddy 自定义连接器中。
 
-- `*-offline.zip` 面向 Apple Silicon Mac 内测。包内的「安装并复制连接配置.command」使用自带运行时安装，复制当前用户对应的配置，用户在 WorkBuddy 的自定义连接器界面确认。安装器仅写它管理的运行程序和两个技能；升级前备份有改动的旧文件。WorkBuddy 的其他连接和权限由用户管理。
+- `*-offline.zip` 面向 Apple Silicon Mac 内测。首次安装按[离线安装说明](distribution/README.md)添加自定义连接。已有 `kaipai-desktop` 自定义配置时，安装入口只同步两个技能；也支持显式只更新技能。旧文件由安装器备份。
 - `*.tgz` 是包含同一运行程序的 Node 包。对外发布时，用已签名、公证并验收的产物构建，将该文件放到生成时指定的 HTTPS 目录，确保文件名和版本匹配。
 - `*-market.zip` 为 WorkBuddy 开放平台提交材料，内含连接器元信息、图标、两个技能和 stdio 配置。配置指向上述固定版本的 TGZ。开放平台审核通过、运行程序可下载后，用户可在市场连接。
 

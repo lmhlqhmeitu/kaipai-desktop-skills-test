@@ -9,7 +9,20 @@ import shutil
 import tempfile
 
 
-def prepare(executable, skills, home):
+def needs_connection_config(home):
+    # 已配置但停用或待信任也是已有连接。配置不可读时只更新技能，避免重复引导。
+    try:
+        with (home / ".workbuddy/mcp.json").open("rb") as stream:
+            config = json.load(stream)
+    except FileNotFoundError:
+        return True
+    except (OSError, ValueError):
+        return False
+    servers = config.get("mcpServers", {}) if isinstance(config, dict) else None
+    return isinstance(servers, dict) and "kaipai-desktop" not in servers
+
+
+def prepare(executable, skills, home, *, skills_only=False):
     base = home / "Library/Application Support/Kaipai/WorkBuddy"
     installed = home / ".workbuddy/skills"
     for directory in (base, installed):
@@ -18,7 +31,7 @@ def prepare(executable, skills, home):
             raise ValueError(f"unsafe_install_directory: {directory}")
 
     binary = base / "kaipai-workbuddy"
-    targets = [(executable, binary)]
+    targets = []
     manifest = json.loads((skills / "manifest.json").read_bytes())
     for item in manifest["skills"]:
         source = skills / item["name"]
@@ -31,6 +44,9 @@ def prepare(executable, skills, home):
     backup = None
     with os.fdopen(os.open(base / ".install.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600), "rb+") as lock, ExitStack() as stack:
         fcntl.flock(lock, fcntl.LOCK_EX)
+        configure = not skills_only and needs_connection_config(home)
+        if configure:
+            targets.insert(0, (executable, binary))
         changes = []
         for source, target in targets:
             if target.is_symlink() or (target.exists() and target.is_file() != source.is_file()):
@@ -64,7 +80,7 @@ def prepare(executable, skills, home):
                 rollback.pop_all()
             if not any(backup.iterdir()):
                 backup.rmdir()
-    return binary
+    return binary if configure else None
 
 
 def same_payload(source, target):
