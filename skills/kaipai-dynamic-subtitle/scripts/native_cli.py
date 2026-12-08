@@ -565,6 +565,11 @@ def inspect_result(payload, command, task_id, exit_code, expected_output=None, q
             # 旧版官网回执用固定登录动作表达前置条件。商店版仅返回状态，不触发窗口。
             if payload.get("login_required") is True or dialog == LOGIN_URL:
                 summary["login_required"] = True
+    if (command == "one_click_pack" and not payload["ok"] and payload.get("task_id") == task_id
+            and payload.get("error") == "NOT_LOGGED_IN" and payload.get("exit_code") == exit_code == 2
+            and payload.get("login_required") is True and payload.get("reason") == "template_trial_exhausted"
+            and payload.get("result_delivery_ok") is not False):
+        summary["login_required"] = True
     if (payload.get("task_status") not in (None, "completed")
             or payload.get("quota_status") in ("unknown", "pending")
             or payload.get("source_changed") is True or payload.get("artifact_validation_failed") is True):
