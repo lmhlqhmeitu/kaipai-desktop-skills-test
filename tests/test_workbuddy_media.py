@@ -69,6 +69,22 @@ class WorkBuddyMediaTest(unittest.TestCase):
             staging.snapshot(self.source, dest, delivered=False)
         self.assertEqual(dest.read_bytes(), b"unchanged")
 
+    def test_drop_publishes_one_private_file(self):
+        # 同时覆盖 APFS 快照和跨卷使用的复制路径；收件方只接受单硬链接文件。
+        for mode in (0o700, 0o755):
+            folder = self.root / str(mode)
+            folder.mkdir()
+            folder.chmod(mode)
+            dest = folder / "delivered.mov"
+            staging.snapshot(self.source, dest, delivered=False)
+            self.assertEqual(list(folder.iterdir()), [dest])
+            self.assertEqual(dest.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(dest.stat().st_nlink, 1)
+            self.assertEqual(dest.read_bytes(), self.source.read_bytes())
+            with self.assertRaises(FileExistsError):
+                staging.snapshot(self.source, dest, delivered=False)
+            self.assertEqual(list(folder.iterdir()), [dest])
+
     def test_resume_requires_definite_generation_lock(self):
         r = {"ok":False, "task_id":self.tid, "command":"subtitle create", "exit_code":8,
              "error":"DRAFT_BUSY", "diagnostic":{"next_action":"wait_for_release",

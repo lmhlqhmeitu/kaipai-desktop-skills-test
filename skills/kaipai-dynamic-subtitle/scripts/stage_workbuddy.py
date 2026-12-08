@@ -22,32 +22,46 @@ def private_directory(path):
 
 
 def snapshot(source_path, target, delivered):
-    # 从同一个 fd 读类型和数据。先在私有临时目录生成快照，然后独占发布完整文件。
     with os.fdopen(os.open(source_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as source:
         src = os.fstat(source.fileno())
         if (not stat.S_ISREG(src.st_mode) or src.st_size < 8
                 or (delivered and (src.st_uid != os.getuid() or src.st_nlink != 1))):
             raise ValueError("staged_video_invalid")
-        with tempfile.TemporaryDirectory(dir=target.parent) as folder:
-            tmp = Path(folder) / "video"
-            parent = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-            try:
-                clone = ctypes.CDLL(None, use_errno=True).fclonefileat
+        parent = os.open(target.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            libc = ctypes.CDLL(None, use_errno=True)
+            name = os.fsencode(target.name)
+            # APFS 在一个系统调用内完成快照并拒绝覆盖。私有目录中无需再建临时目录或硬链接。
+            if not os.fstat(parent).st_mode & 0o077:
+                clone = libc.fclonefileat
                 clone.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint32]
                 clone.restype = ctypes.c_int
-                if clone(source.fileno(), parent, b"video", 0) != 0:
+                if clone(source.fileno(), parent, name, 0) == 0:
+                    os.chmod(target, 0o600, follow_symlinks=False)
+                    return
+                err = ctypes.get_errno()
+                if err not in (errno.EXDEV, errno.ENOTSUP):
+                    raise OSError(err, os.strerror(err))
+            # 跨卷时在目标卷完成复制和稳定性检查，最后用 Darwin RENAME_EXCL 独占发布。
+            # 成功路径只移动已写完的文件，收件箱里不会同时出现两个硬链接。
+            fd, path = tempfile.mkstemp(prefix=".staging-", dir=target.parent)
+            try:
+                with os.fdopen(fd, "wb") as dst:
+                    shutil.copyfileobj(source, dst, 1024 * 1024)
+                end = os.fstat(source.fileno())
+                if (src.st_size, src.st_mtime_ns) != (end.st_size, end.st_mtime_ns):
+                    raise ValueError("staged_video_changed")
+                rename = libc.renameatx_np
+                rename.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+                rename.restype = ctypes.c_int
+                if rename(parent, os.fsencode(os.path.basename(path)), parent, name, 0x00000004) != 0:
                     err = ctypes.get_errno()
-                    if err not in (errno.EXDEV, errno.ENOTSUP):
-                        raise OSError(err, "clone")
-                    with tmp.open("xb") as dst:
-                        shutil.copyfileobj(source, dst, 1024 * 1024)
-            finally:
-                os.close(parent)
-            end = os.fstat(source.fileno())
-            if (src.st_size, src.st_mtime_ns) != (end.st_size, end.st_mtime_ns):
-                raise ValueError("staged_video_changed")
-            tmp.chmod(0o600)
-            os.link(tmp, target)
+                    raise OSError(err, os.strerror(err))
+            except BaseException:
+                os.unlink(path)
+                raise
+        finally:
+            os.close(parent)
 
 
 def main():
