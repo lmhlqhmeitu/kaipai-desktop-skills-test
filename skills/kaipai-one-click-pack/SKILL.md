@@ -15,6 +15,14 @@ description: 使用本机开拍桌面客户端将本地视频一键成片，或�
 
 已确认失败的操作到此结束。即使此前握手成功，业务回执中的 `client_trust.ok=false` 也表示该步骤被客户端校验拦住。不要为了继续这次操作去搜索磁盘、枚举其他安装、阅读历史日志或更换客户端重试。用户随后要求排障时再按原任务收集诊断。登录恢复和 macOS Codex 的定位阶段沙盒验签分别按[客户端接入](references/platform.md)已有条件执行。
 
+## WorkBuddy 的 macOS 商店版
+
+在当前运行宿主确认为 WorkBuddy 时，从本次会话的工具目录（包括延迟加载工具）查找开拍连接器。目录中没有 `kaipai_capabilities` 时，先按下方流程定位。只有 Apple Silicon Mac 上、已验证为商店版、且本次定位返回 `app_store_sandbox_reinit_denied` 和 `client_started: false` 时，才在对话中提示：「当前 WorkBuddy 的默认权限无法直接启动 Mac App Store 版开拍。请安装或启用『开拍桌面版』连接器，然后回到这里继续。」同时给出[测试版连接器安装页](https://github.com/lmhlqhmeitu/kaipai-desktop-skills-test/releases/tag/workbuddy-v0.3.7)，停在本次请求。安装路径不代表当前宿主；其他平台、官网包、验签失败和权益错误按各自回执处理。已找到工具但调用失败时报告该工具的实际错误，避免反复提示安装。
+
+当用户要对本地 MP4 或 MOV 生成并导出视频，且已连接开拍的 `kaipai-desktop` 本地连接器时，先调用该连接器的 `kaipai_capabilities`。只在本次返回商店渠道、发布者已验证时继续。生成一个新的 16 位小写十六进制任务号，使用 WorkBuddy 本身的文件权限，将用户指定的视频投递到固定收件目录。可运行本技能的 `scripts/stage_workbuddy.py --input <绝对路径> --task-id <任务号>`。无 Python 时可用宿主文件工具创建私有目录 `~/Movies/KaipaiAgent/Inbox` 并独占复制为 `<任务号>.mp4` 或 `<任务号>.mov`，保留原格式，遇到重名停止。宿主拒绝读取素材或写入收件箱时停止。
+
+调用同一连接器的 `kaipai_one_click_pack`，传入上述 `task_id`。可选的 `selection` 是用户指定的模板或配方 ID，默认 `random`。工具会生成草稿并导出到开拍已授权的目录。成功时交付本次回执的 `output`；用户另指定交付位置时，用宿主自身的文件权限复制成片。超时或响应丢失只用 `kaipai_task_status` 查询原号。仅当生成阶段明确返回 `DRAFT_BUSY` 且用户已保存退出并要求继续时，才用同一任务号、同一参数加 `resume_after_unlock=true`。进入导出、核销未知、权益不足或登录失败时，保留生成与导出两个任务号并报告；不得换号重做或发起购买。
+
 ## 定位客户端
 
 macOS 上执行商店版时必须先通过本技能定位工具的启动检查。在受限宿主中遇到 `app_store_sandbox_reinit_denied` 或 `app_store_launch_context_unknown`，本次任务停在握手之前。不可直接启动开拍重试或改用 GUI。见[商店客户端接入](references/platform.md#mac-app-store-客户端)。

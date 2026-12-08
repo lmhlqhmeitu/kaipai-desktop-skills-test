@@ -43,6 +43,8 @@ KAIPAI_NATIVE_CLIENT、$clientPath、$helper 均指当前环境真实绝对路�
 
 ## Mac App Store 客户端
 
+WorkBuddy 已连接开拍本地连接器时，可按本技能的「WorkBuddy 的 macOS 商店版」一节执行本地视频生成与导出。连接器在宿主批准的工具执行环境中独立做启动检查、整包验签和本次原生握手。连接器本身也返回拒绝时停止。
+
 两项技能共用同一套启动检查。定位器先验证发布者，再读取当前 macOS 进程的沙盒策略。策略禁止子进程重新初始化商店沙盒时返回 `app_store_sandbox_reinit_denied`；查询不可用时返回 `app_store_launch_context_unknown`。两者都带有 `client_started: false`，没有提交任务，也没有可用于业务的入口。向用户报告当前宿主无法启动商店 CLI，然后结束。不要改用裸命令、其他启动器或电脑操控，不要更改宿主的安全设置。即使宿主有命令审批，批准执行与能够初始化第二个沙盒也是两个条件。切换执行环境后须重新定位；业务命令只能在通过握手的执行环境中运行。
 
 当定位结果的 `client_identity.channel` 为 `mac_app_store`，使用本次已验证的商店客户端。必须有原生发布者验证、桌面端导出计费及业务命令，两项内嵌技能能力均应为 false，命令目录中没有四项技能维护命令。两层验签均须成功。原生握手的 `runtime_integrity.client_trust` 须含 `ok: true`、`publisher_verified: true` 和 `channel: mac_app_store`，外层 `publisher_verified` 也须为 true。签名通过但握手未满足时停止。商店版无需内嵌 skill 清单。

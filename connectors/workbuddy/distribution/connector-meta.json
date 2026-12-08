@@ -1,0 +1,13 @@
+{
+  "name": "开拍桌面版",
+  "name_zh": "开拍桌面版",
+  "name_en": "Kaipai Desktop",
+  "description": "使用本机开拍为视频一键成片或生成动态字幕，并导出 MP4。",
+  "description_zh": "使用本机开拍为视频一键成片或生成动态字幕，并导出 MP4。",
+  "description_en": "Create a one-click video or generate dynamic subtitles with Kaipai Desktop and export an MP4.",
+  "source": "kaipai-desktop",
+  "type": "mcp",
+  "minWorkbuddyVersion": "5.0.0",
+  "examples_zh": ["用开拍把这个视频一键成片并导出 MP4", "用开拍给这个视频加动态字幕并导出 MP4"],
+  "examples_en": ["Create a one-click video in Kaipai and export an MP4.", "Add dynamic subtitles to this video in Kaipai and export an MP4."]
+}
