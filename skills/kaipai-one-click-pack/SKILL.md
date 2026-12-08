@@ -5,7 +5,7 @@ description: 使用本机开拍桌面客户端将本地视频一键成片，或�
 
 # 开拍一键成片
 
-直接使用这台 Windows 或 macOS 电脑上的开拍桌面客户端。首次执行任务先定位客户端；未找到时，在对话中给出下载地址，由用户自行点击：Windows 使用[Omnibus 内测构建页](https://omnibus.meitu-int.com/apps/actiondesktop:pc/build?branch=release/1.1.90)，macOS 使用[开拍桌面版下载页](https://www.kaipai.com/desktop-download)，提示安装后再继续。找到客户端但校验失败时，报告具体原因并停止。
+直接使用这台 Windows 或 macOS 电脑上的开拍桌面客户端。首次执行任务先定位客户端；未找到时，在对话中给出下载地址，由用户自行点击：Windows 使用[Omnibus 内测构建页](https://omnibus.meitu-int.com/apps/actiondesktop:pc/build?branch=release/1.1.90)，macOS 使用[开拍桌面版下载页](https://www.kaipai.com/desktop)，提示安装后再继续。找到客户端但校验失败时，报告具体原因并停止。
 
 通过原生开拍客户端生成草稿，需要视频文件时继续导出。需要同一台 Windows 或 macOS 上的原生开拍客户端、本地文件和进程执行权限；在线模板、识别和权益需要网络。先读取[客户端接入](references/platform.md)，确认当前环境可以执行同一台电脑上的开拍客户端。
 
