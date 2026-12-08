@@ -425,8 +425,17 @@ def inspect_result(payload, command, task_id, exit_code, expected_output=None, q
                    "INSUFFICIENT_BEANS": (3, (LOGIN_URL, "--export-dialog=meidou")),
                    "NOT_LOGGED_IN": (2, (LOGIN_URL,))}
         expected = allowed.get(payload.get("error")) if isinstance(payload.get("error"), str) else None
-        if expected and expected[0] == exit_code and dialog in expected[1]:
-            summary["entitlement_dialog_argument"] = dialog
+        if expected and expected[0] == exit_code:
+            if dialog in expected[1]:
+                summary["entitlement_dialog_argument"] = dialog
+            # 旧版官网回执用固定登录动作表达前置条件。商店版仅返回状态，不触发窗口。
+            if payload.get("login_required") is True or dialog == LOGIN_URL:
+                summary["login_required"] = True
+    if (command == "one_click_pack" and not payload["ok"] and payload.get("task_id") == task_id
+            and payload.get("error") == "NOT_LOGGED_IN" and payload.get("exit_code") == exit_code == 2
+            and payload.get("login_required") is True and payload.get("reason") == "template_trial_exhausted"
+            and payload.get("result_delivery_ok") is not False):
+        summary["login_required"] = True
     if (payload.get("task_status") not in (None, "completed")
             or payload.get("quota_status") in ("unknown", "pending")
             or payload.get("source_changed") is True or payload.get("artifact_validation_failed") is True):
