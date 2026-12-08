@@ -4,7 +4,7 @@
 
 ## 快速开始
 
-1. 在运行 AI 助手的 Windows 或 macOS 电脑上安装开拍桌面版 1.1.90 或更高版本。[下载开拍桌面版](https://www.kaipai.com/desktop-download)
+1. 在运行 AI 助手的 Windows 或 macOS 电脑上安装开拍桌面版 1.1.90 或更高版本。[下载开拍桌面版](https://www.kaipai.com/desktop)
 2. 在本仓库页面点击 **Code → HTTPS**，复制仓库地址。
 3. 在要使用技能的项目目录打开终端。以 Codex 为例，将下面的 `仓库地址` 替换为刚复制的链接，运行命令安装两个技能。安装命令需要 Node.js 和 npm。
 

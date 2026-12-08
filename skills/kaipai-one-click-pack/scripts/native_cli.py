@@ -339,7 +339,7 @@ def locate(client=None, timeout=15, env=None, platform=None, development_sha256=
     candidates = [Path(explicit)] if explicit is not None else discover_candidates(platform, env)
     if not candidates:
         install_url = ("https://omnibus.meitu-int.com/apps/actiondesktop:pc/build?branch=release/1.1.90"
-                       if platform == "win32" else "https://www.kaipai.com/desktop-download")
+                       if platform == "win32" else "https://www.kaipai.com/desktop")
         raise ContractError("native_client_not_found", candidates=[], install_url=install_url)
     deadline = time.monotonic() + timeout
     ready = []
