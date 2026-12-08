@@ -6,6 +6,8 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import plistlib
+from xml.parsers.expat import ExpatError
 import re
 import subprocess
 import stat
@@ -58,7 +60,7 @@ def decode_json(raw):
     return result
 
 
-def read_json(path):
+def read_regular_bytes(path):
     try:
         path = Path(path)
         if not stat.S_ISREG(path.lstat().st_mode):
@@ -68,17 +70,27 @@ def read_json(path):
         with os.fdopen(os.open(path, flags), "rb") as stream:
             if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
                 raise ContractError("result_unreadable")
-            return decode_json(stream.read(MAX_JSON_BYTES + 1))
+            return stream.read(MAX_JSON_BYTES + 1)
     except OSError:
         raise ContractError("result_unreadable") from None
 
 
+def read_json(path):
+    return decode_json(read_regular_bytes(path))
+
+
 def version_tuple(value):
     # 正式版本不接受未验证的预发布后缀；构建标识不改变兼容区间。
-    match = re.fullmatch(r"(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:\+[\w.-]+)?", str(value))
+    match = re.fullmatch(r"([0-9]{1,9})\.([0-9]{1,9})\.([0-9]{1,9})(?:\+[\w.-]+)?", str(value))
     if not match:
         raise ContractError("client_version_invalid")
     return tuple(int(part) for part in match.groups())
+
+
+def check_minimum_version(version, manifest):
+    minimum = manifest["minimum_client_version"]
+    if version_tuple(version) < version_tuple(minimum):
+        raise ContractError("client_version_incompatible", client_version=version, minimum=minimum)
 
 
 def validate_capabilities(payload, manifest):
@@ -86,11 +98,10 @@ def validate_capabilities(payload, manifest):
     if (payload.get("ok") is not True or payload.get("command") != "capabilities"
             or payload.get("cli_name") != "kaipai"):
         raise ContractError("native_contract_required")
+    check_minimum_version(payload.get("client_version"), manifest)
     for field in ("schema_version", "input_schema_version"):
         if type(payload.get(field)) is not int or payload[field] != manifest[field]:
             raise ContractError("schema_incompatible", field=field)
-    if version_tuple(payload.get("client_version")) < version_tuple(manifest["minimum_client_version"]):
-        raise ContractError("client_version_incompatible", minimum=manifest["minimum_client_version"])
     security = payload.get("security", {})
     if not isinstance(security, dict) or any(security.get(key) is not True for key in manifest.get("required_security", [])):
         raise ContractError("native_security_contract_required")
@@ -234,6 +245,26 @@ def installed_windows_clients():
     return result
 
 
+def macos_bundle_version(path):
+    # 此处只提前拒绝过旧版本。元数据缺失时仍须验签并检查原生握手。
+    contents = path.parent.parent
+    if contents.parent.suffix.lower() != ".app" or path != contents / "MacOS/Kaipai":
+        return None
+    try:
+        raw = read_regular_bytes(contents / "Info.plist")
+        if len(raw) > MAX_JSON_BYTES:
+            return None
+        info = plistlib.loads(raw)
+        if isinstance(info, dict) and info.get("CFBundleIdentifier") == "com.meitu.action":
+            version = info.get("CFBundleShortVersionString")
+            if isinstance(version, str):
+                version_tuple(version)
+                return version
+    except (ContractError, plistlib.InvalidFileException, ExpatError, ValueError, OverflowError, RecursionError):
+        pass
+    return None
+
+
 def windows_file_version(path):
     """只读 PE 版本资源，先排除明确过旧的 GUI 客户端，避免探测将其启动。"""
     if sys.platform != "win32":
@@ -274,9 +305,10 @@ def discover_candidates(platform, env):
     if platform == "win32":
         candidates = [script.parents[3] / "Kaipai.exe"] + installed_windows_clients()
     else:
-        candidates = [script.parents[4] / "MacOS/Kaipai",
-                      Path("/Applications/Kaipai.app/Contents/MacOS/Kaipai"),
-                      Path.home() / "Applications/Kaipai.app/Contents/MacOS/Kaipai"]
+        candidates = [script.parents[4] / "MacOS/Kaipai"]
+        for directory in (Path("/Applications"), Path.home() / "Applications"):
+            for name in ("开拍.app", "Kaipai.app"):
+                candidates.append(directory / name / "Contents/MacOS/Kaipai")
     for directory in env.get("PATH", "").split(os.pathsep):
         if os.path.isabs(directory):
             candidates.append(Path(directory) / ("Kaipai.exe" if platform == "win32" else "Kaipai"))
@@ -350,10 +382,13 @@ def locate(client=None, timeout=15, env=None, platform=None, development_sha256=
             raise ContractError("probe_timeout")
         try:
             path = native_path(candidate, platform)
-            file_version = windows_file_version(path) if platform == "win32" else None
-            if file_version is not None and file_version < version_tuple(manifest["minimum_client_version"]):
-                raise ContractError("client_version_incompatible", client_version=".".join(map(str, file_version)),
-                                    minimum=manifest["minimum_client_version"])
+            if platform == "win32":
+                file_version = windows_file_version(path)
+                version = ".".join(map(str, file_version)) if file_version is not None else None
+            else:
+                version = macos_bundle_version(path)
+            if version is not None:
+                check_minimum_version(version, manifest)
             identity = verify_publisher(path, platform, max(0.01, deadline - time.monotonic()), development_sha256)
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -364,14 +399,17 @@ def locate(client=None, timeout=15, env=None, platform=None, development_sha256=
                 raise ContractError("native_trust_not_enforced")
             ready.append((path, capabilities, identity))
         except ContractError as error:
-            rejected.append({"client": str(candidate), "reason": error.reason})
+            rejection = {"client": str(candidate), "reason": error.reason}
+            if error.reason == "client_version_incompatible":
+                rejection.update(error.details)
+            rejected.append(rejection)
             if explicit is not None or (len(candidates) == 1 and error.details.get("verification_context") == "codex_seatbelt"):
                 raise
-            if platform == "win32" and len(candidates) == 1:
+            if len(candidates) == 1:
                 # 已定位客户端时保留真实拒绝原因及版本，避免宿主误当成未安装而另找程序。
                 raise ContractError(error.reason, **error.details, candidates=rejected) from None
     if not ready:
-        raise ContractError("native_clients_rejected" if platform == "win32" else "native_client_not_found",
+        raise ContractError("native_clients_rejected",
                             candidates=rejected)
     if len(ready) != 1:
         raise ContractError("native_client_ambiguous", candidates=[str(item[0]) for item in ready])
@@ -487,7 +525,10 @@ def inspect_result(payload, command, task_id, exit_code, expected_output=None, q
         try:
             validate_capabilities(payload, load_manifest())
         except ContractError as error:
-            return stop(error.reason)
+            failure = stop(error.reason)
+            if error.reason == "client_version_incompatible":
+                failure.update(error.details)
+            return failure
         if payload.get("dry_run") or payload["runtime_integrity"].get("publisher_verified") is not True:
             return stop("native_trust_not_enforced")
         return dict(summary, ok=True, state="query_completed")

@@ -17,7 +17,7 @@ python "<技能绝对目录>/scripts/native_cli.py" locate --client "<原生客�
 
 随 App 自动注册的技能在 `references/installed-client.json` 中记录原生客户端绝对路径。辅助工具优先使用显式 `--client`，其次是 `KAIPAI_NATIVE_CLIENT`，再使用有效的安装路径提示；每种入口都仍需原生二进制和能力握手。App 已移走时提示失效，回到正常发现；没有 Python 时可读取该文件获得候选路径，再按下方直接验证。
 
-自动定位仅检查随客户端携带的技能相邻安装位置、Windows 既有卸载注册信息、macOS 标准应用目录以及 PATH 的原生程序，不递归扫描磁盘。Windows 可读取 PE 版本资源时先排除明确过旧的客户端，避免将旧 GUI 程序启动；仍须能力握手。多个兼容候选需用户明确选择；自动发现没有候选时，在对话中给出下载地址，由用户自行点击：Windows 使用[Omnibus 内测构建页](https://omnibus.meitu-int.com/apps/actiondesktop:pc/build?branch=release/1.1.90)，macOS 使用[开拍桌面版官网下载页](https://www.kaipai.com/desktop)，提示安装后重新定位。若已安装在自定义目录，也可提供客户端绝对路径。发现候选但验证失败时，按返回原因处理。单候选能力查询最多 5 秒，所有候选共用默认 15 秒预算，可用 --timeout 调整到不超过 60 秒。
+自动定位仅检查随客户端携带的技能相邻安装位置、Windows 既有卸载注册信息、macOS 标准应用目录以及 PATH 的原生程序，不递归扫描磁盘。Windows 读取 PE 文件版本资源，macOS 读取开拍 App 的 `Contents/Info.plist` 中的 `CFBundleShortVersionString`。可识别的旧版本在启动前排除。符合最低版本仍须验签和握手。多个兼容候选需用户明确选择；自动发现没有候选时，在对话中给出下载地址，由用户自行点击：Windows 使用[Omnibus 内测构建页](https://omnibus.meitu-int.com/apps/actiondesktop:pc/build?branch=release/1.1.90)，macOS 使用[开拍桌面版官网下载页](https://www.kaipai.com/desktop)，提示安装后重新定位。若已安装在自定义目录，也可提供客户端绝对路径。发现候选但验证失败时，按返回原因处理。单候选能力查询最多 5 秒，所有候选共用默认 15 秒预算，可用 --timeout 调整到不超过 60 秒。
 
 只有退出码 0 且返回 ok: true 才定位成功。保存 entry.command 和 entry.args，后续用独立参数数组调用；login_entry 为同一程序、不带 --cli 的登录入口。不要把返回 JSON 拼成 shell 命令字符串。脚本不执行媒体业务，握手使用临时 --result-file，结束后清理；stdout/stderr 直接丢弃，不保存或回显 SDK 原始日志。
 
