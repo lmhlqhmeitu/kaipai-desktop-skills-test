@@ -13,8 +13,15 @@ import tempfile
 
 
 def private_directory(path):
-    path.mkdir(mode=0o700, exist_ok=True)
-    info = path.lstat()
+    # 已存在时只查元信息。部分宿主对 mkdir 的代理即使指定 exist_ok 也会返回 EEXIST。
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        try:
+            path.mkdir(mode=0o700)
+        except FileExistsError:
+            pass
+        info = path.lstat()
     if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid()
             or info.st_mode & 0o022 or path.resolve() != path):
         raise ValueError("unsafe_job_directory")
@@ -64,6 +71,31 @@ def snapshot(source_path, target, delivered):
             os.close(parent)
 
 
+def deliver(source_path, inbox, task_id, ext):
+    # 宿主内只使用普通文件流。任务目录独占创建，完成标志在文件关闭后产生。
+    # 即使权限确认中断或宿主重放，连接器也不会接收未完成的素材。
+    folder = inbox / task_id
+    try:
+        folder.mkdir(mode=0o700)
+    except FileExistsError:
+        if os.path.lexists(folder):
+            raise ValueError("input_already_staged") from None
+        raise
+    target = folder / ("source" + ext)
+    flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW
+    with os.fdopen(os.open(source_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as src:
+        before = os.fstat(src.fileno())
+        if not stat.S_ISREG(before.st_mode) or before.st_size < 8:
+            raise ValueError("staged_video_invalid")
+        with os.fdopen(os.open(target, flags, 0o600), "wb") as dst:
+            shutil.copyfileobj(src, dst, 1024 * 1024)
+            size = dst.tell()
+        after = os.fstat(src.fileno())
+        if size != before.st_size or (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
+            raise ValueError("staged_video_changed")
+    os.close(os.open(folder / "ready", flags, 0o600))
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--input", type=Path, required=True)
@@ -76,12 +108,11 @@ def main():
             raise ValueError("invalid_job_arguments")
         base = private_directory(Path.home() / "Movies" / "KaipaiAgent")
         inbox = private_directory(base / "Inbox")
-        snapshot(args.input, inbox / (args.task_id + ext), delivered=False)
+        deliver(args.input, inbox, args.task_id, ext)
         print(json.dumps({"ok": True, "task_id": args.task_id}))
         return 0
     except (OSError, ValueError) as exc:
-        reason = str(exc) if isinstance(exc, ValueError) else (
-            "input_already_staged" if isinstance(exc, FileExistsError) else "staging_io_failed")
+        reason = str(exc) if isinstance(exc, ValueError) else "staging_io_failed"
         print(json.dumps({"ok": False, "reason": reason, "auto_retry": False}))
         return 1
 

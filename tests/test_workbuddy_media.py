@@ -85,6 +85,23 @@ class WorkBuddyMediaTest(unittest.TestCase):
                 staging.snapshot(self.source, dest, delivered=False)
             self.assertEqual(list(folder.iterdir()), [dest])
 
+    def test_existing_private_inbox_is_read_only_during_lookup(self):
+        # WorkBuddy 的文件代理可能把对已有目录的 mkdir 视为冲突。
+        with patch.object(Path, "mkdir", side_effect=FileExistsError(17, "File exists")):
+            self.assertEqual(staging.private_directory(self.inbox), self.inbox)
+
+    def test_host_delivery_requires_closed_file_and_ready_marker(self):
+        task_id = "0b1234567890bcde"
+        job = self.ledger / task_id
+        job.mkdir()
+        staging.deliver(self.source, self.inbox, task_id, ".mov")
+        with self.assertRaisesRegex(ValueError, "input_already_staged"):
+            staging.deliver(self.source, self.inbox, task_id, ".mov")
+        self.assertEqual(jobs.stage_video(self.inbox, job, task_id).read_bytes(), self.source.read_bytes())
+        (self.inbox / task_id / "ready").unlink()
+        with self.assertRaisesRegex(jobs.native.ContractError, "staged_video_required"):
+            jobs.stage_video(self.inbox, job, task_id)
+
     def test_resume_requires_definite_generation_lock(self):
         r = {"ok":False, "task_id":self.tid, "command":"subtitle create", "exit_code":8,
              "error":"DRAFT_BUSY", "diagnostic":{"next_action":"wait_for_release",

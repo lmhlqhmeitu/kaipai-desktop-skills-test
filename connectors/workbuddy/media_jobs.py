@@ -29,6 +29,16 @@ def job_paths():
 
 def stage_video(inbox, job, task_id):
     matches = [p for ext in (".mp4", ".mov") if (p := inbox / (task_id + ext)).exists()]
+    # 新版普通文件流交付以 ready 标志发布，旧版按任务号平铺的完整文件仍可读取。
+    delivery = inbox / task_id
+    if os.path.lexists(delivery):
+        folder = delivery.lstat()
+        if not stat.S_ISDIR(folder.st_mode) or folder.st_uid != os.getuid() or folder.st_mode & 0o077:
+            raise native.ContractError("unsafe_job_directory")
+        ready = delivery / "ready"
+        if not ready.is_file() or ready.is_symlink():
+            raise native.ContractError("staged_video_required")
+        matches.extend(p for ext in (".mp4", ".mov") if (p := delivery / ("source" + ext)).exists())
     if len(matches) != 1:
         raise native.ContractError("staged_video_required")
     video = matches[0]
